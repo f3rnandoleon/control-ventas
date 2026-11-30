@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import { crearCompra, getCompra, reemplazarCompra } from "@/services/compras.service";
 import { getProductosInventario } from "@/services/inventario.service";
+import { getAjustesAdmin } from "@/services/ajustes.service";
 import type { ProductoInventario } from "@/types/inventario";
 import type { Variante } from "@/types/producto";
 import type { Compra } from "@/types/compra";
@@ -41,7 +42,7 @@ export default function NuevaCompraForm() {
   const [proveedor, setProveedor] = useState("");
   const [comprobanteReferencia, setComprobanteReferencia] = useState("");
   const [monedaOrigen, setMonedaOrigen] = useState<"PEN" | "BOB" | "USD">("PEN");
-  const [tipoCambio, setTipoCambio] = useState<number>(1.85);
+  const [tipoCambio, setTipoCambio] = useState<number>(2.1);
   const [notas, setNotas] = useState("");
 
   // Items
@@ -51,18 +52,18 @@ export default function NuevaCompraForm() {
   const [selectedProductoId, setSelectedProductoId] = useState("");
   const [selectedVarianteKey, setSelectedVarianteKey] = useState("");
   const [itemCantidad, setItemCantidad] = useState<number>(10);
-  const [itemCostoOrigen, setItemCostoOrigen] = useState<number>(35);
+  const [itemCostoOrigen, setItemCostoOrigen] = useState<number>(0);
 
   useEffect(() => {
     const load = async () => {
       try {
-        const [prods, politicasRes] = await Promise.all([
+        const [prods, ajustes] = await Promise.all([
           getProductosInventario(),
-          fetch("/api/public/politicas").then((r) => (r.ok ? r.json() : null)),
+          getAjustesAdmin().catch(() => null),
         ]);
         setProductos(prods);
-        if (politicasRes?.tipoCambioOficial) {
-          setTipoCambio(politicasRes.tipoCambioOficial);
+        if (!corregirId && ajustes?.finanzas?.tipoCambioPEN_BOB) {
+          setTipoCambio(ajustes.finanzas.tipoCambioPEN_BOB);
         }
       } catch {
         toast.error("Error al cargar productos");
@@ -71,7 +72,7 @@ export default function NuevaCompraForm() {
       }
     };
     load();
-  }, []);
+  }, [corregirId]);
 
   // Cargar datos de la compra original si estamos en modo corrección
   useEffect(() => {
@@ -138,22 +139,104 @@ export default function NuevaCompraForm() {
     );
   }, [availableVariantes, selectedVarianteKey]);
 
-  // Al cambiar producto, resetear selección de variante
+  const resolveSuggestedOriginCost = (
+    prod: ProductoInventario | undefined,
+    variante: Variante | undefined,
+    moneda: "PEN" | "BOB" | "USD",
+    tc: number
+  ): number => {
+    if (!prod) return 0;
+
+    const varCostBob = Number(variante?.precioCosto || 0);
+    const prodCostBob = Number(prod.precioCosto || 0);
+    const hasCustomVariantCost = varCostBob > 0 && varCostBob !== prodCostBob;
+
+    // Si la variante tiene un costo propio distinto al base del producto, usar ese costo
+    if (hasCustomVariantCost) {
+      if (moneda === "PEN" && tc > 0) {
+        return Number((varCostBob / tc).toFixed(2));
+      }
+      return Number(varCostBob.toFixed(2));
+    }
+
+    // Si se compra en PEN y el producto guardó su costo original en PEN, usarlo directamente
+    if (
+      moneda === "PEN" &&
+      prod.costoOrigen?.moneda === "PEN" &&
+      Number(prod.costoOrigen.montoOriginal || 0) > 0
+    ) {
+      return Number(Number(prod.costoOrigen.montoOriginal).toFixed(2));
+    }
+
+    const costoBob = varCostBob || prodCostBob || 0;
+    if (costoBob <= 0) return 0;
+
+    if (moneda === "PEN" && tc > 0) {
+      return Number((costoBob / tc).toFixed(2));
+    }
+    return Number(costoBob.toFixed(2));
+  };
+
+  // Al cambiar producto, resetear selección de variante y prellenar costo sugerido
   const handleProductoChange = (id: string) => {
     setSelectedProductoId(id);
     const prod = productos.find((p) => p._id === id);
     if (prod && prod.variantes?.length > 0) {
       const firstV = prod.variantes[0];
       setSelectedVarianteKey(firstV.varianteId || `${firstV.color}-${firstV.talla}`);
-      // Prellenar costo sugerido
-      const costoSugerido = firstV.precioCosto || prod.precioCosto || 0;
-      if (monedaOrigen === "PEN" && tipoCambio > 0) {
-        setItemCostoOrigen(Number((costoSugerido / tipoCambio).toFixed(2)));
-      } else {
-        setItemCostoOrigen(costoSugerido);
-      }
+      setItemCostoOrigen(
+        resolveSuggestedOriginCost(prod, firstV, monedaOrigen, tipoCambio)
+      );
     } else {
       setSelectedVarianteKey("");
+      setItemCostoOrigen(
+        resolveSuggestedOriginCost(prod, undefined, monedaOrigen, tipoCambio)
+      );
+    }
+  };
+
+  const handleVarianteChange = (nextKey: string) => {
+    setSelectedVarianteKey(nextKey);
+    const nextV = availableVariantes.find(
+      (v) => (v.varianteId || `${v.color}-${v.talla}`) === nextKey
+    );
+    if (activeProducto) {
+      const suggested = resolveSuggestedOriginCost(
+        activeProducto,
+        nextV,
+        monedaOrigen,
+        tipoCambio
+      );
+      if (suggested > 0) {
+        setItemCostoOrigen(suggested);
+      }
+    }
+  };
+
+  const handleMonedaChange = (nextMoneda: "PEN" | "BOB") => {
+    if (nextMoneda === monedaOrigen) return;
+    setMonedaOrigen(nextMoneda);
+
+    if (activeProducto) {
+      const suggested = resolveSuggestedOriginCost(
+        activeProducto,
+        activeVariante,
+        nextMoneda,
+        tipoCambio
+      );
+      if (suggested > 0) {
+        setItemCostoOrigen(suggested);
+        return;
+      }
+    }
+
+    // Si el producto no tenía costo previo pero el usuario ya escribió un monto, convertirlo
+    if (itemCostoOrigen > 0 && tipoCambio > 0) {
+      if (monedaOrigen === "PEN" && nextMoneda === "BOB") {
+        setItemCostoOrigen(Number((itemCostoOrigen * tipoCambio).toFixed(2)));
+      } else if (monedaOrigen === "BOB" && nextMoneda === "PEN") {
+        setItemCostoOrigen(Number((itemCostoOrigen / tipoCambio).toFixed(2)));
+      }
     }
   };
 
@@ -407,7 +490,7 @@ export default function NuevaCompraForm() {
             <div className="inline-flex w-full rounded-xl bg-gray-900 p-1 border border-white/10">
               <button
                 type="button"
-                onClick={() => setMonedaOrigen("PEN")}
+                onClick={() => handleMonedaChange("PEN")}
                 className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition ${
                   monedaOrigen === "PEN"
                     ? "bg-cyan-600 text-white shadow-sm"
@@ -418,7 +501,7 @@ export default function NuevaCompraForm() {
               </button>
               <button
                 type="button"
-                onClick={() => setMonedaOrigen("BOB")}
+                onClick={() => handleMonedaChange("BOB")}
                 className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition ${
                   monedaOrigen === "BOB"
                     ? "bg-cyan-600 text-white shadow-sm"
@@ -507,7 +590,7 @@ export default function NuevaCompraForm() {
                 </label>
                 <select
                   value={selectedVarianteKey}
-                  onChange={(e) => setSelectedVarianteKey(e.target.value)}
+                  onChange={(e) => handleVarianteChange(e.target.value)}
                   disabled={!selectedProductoId || availableVariantes.length === 0}
                   className="w-full rounded-xl bg-gray-900 border border-white/10 px-3.5 py-2.5 text-sm text-white focus:border-cyan-500 focus:outline-none disabled:opacity-50"
                 >
