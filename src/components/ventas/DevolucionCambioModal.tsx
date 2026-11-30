@@ -19,6 +19,7 @@ interface ItemDevolucionState {
   productoId: string;
   varianteId: string;
   nombre: string;
+  modelo?: string;
   color: string;
   talla: string;
   cantidadMax: number;
@@ -34,11 +35,22 @@ interface ItemNuevoCambio {
   productoId: string;
   varianteId: string;
   nombre: string;
+  modelo?: string;
   color: string;
+  colorSecundario?: string;
   talla: string;
   cantidad: number;
   precioUnitario: number;
   precioCosto?: number;
+}
+
+function normalizeSearchText(value?: string | null): string {
+  if (!value) return "";
+  return value
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
 }
 
 export default function DevolucionCambioModal({
@@ -54,6 +66,7 @@ export default function DevolucionCambioModal({
 
   // Catálogo para búsqueda en caso de Cambio
   const [productosCatalogo, setProductosCatalogo] = useState<Producto[]>([]);
+  const [loadingCatalogo, setLoadingCatalogo] = useState(true);
   const [busquedaProducto, setBusquedaProducto] = useState("");
   const [productoSeleccionado, setProductoSeleccionado] = useState<Producto | null>(null);
 
@@ -68,6 +81,7 @@ export default function DevolucionCambioModal({
       productoId: item.productoId,
       varianteId: item.variante.varianteId || "",
       nombre: item.productoSnapshot?.nombre || "Producto",
+      modelo: item.productoSnapshot?.modelo || undefined,
       color: item.variante.color,
       talla: item.variante.talla,
       cantidadMax: item.cantidad,
@@ -83,9 +97,11 @@ export default function DevolucionCambioModal({
 
   // Cargar catálogo de productos y cuentas de dinero
   useEffect(() => {
+    setLoadingCatalogo(true);
     getProductos({ withStock: true })
-      .then(setProductosCatalogo)
-      .catch(() => {});
+      .then((prods) => setProductosCatalogo(prods.filter((p) => p.estado !== "INACTIVO")))
+      .catch(() => {})
+      .finally(() => setLoadingCatalogo(false));
 
     fetch("/api/admin/finanzas/cuentas?activa=true")
       .then((r) => (r.ok ? r.json() : []))
@@ -95,6 +111,21 @@ export default function DevolucionCambioModal({
       })
       .catch(() => {});
   }, []);
+
+  const productosFiltrados = useMemo(() => {
+    const q = normalizeSearchText(busquedaProducto);
+    if (!q) return productosCatalogo;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return productosCatalogo.filter((p) => {
+      const variantesText = (p.variantes || [])
+        .map((v) => `${v.color || ""} ${v.colorSecundario || ""} ${v.talla || ""}`)
+        .join(" ");
+      const searchable = normalizeSearchText(
+        `${p.nombre || ""} ${p.modelo || ""} ${p.sku || ""} ${p.categoria || ""} ${variantesText}`
+      );
+      return tokens.every((token) => searchable.includes(token));
+    });
+  }, [productosCatalogo, busquedaProducto]);
 
   // Totales calculados
   const totalDevuelto = useMemo(() => {
@@ -146,7 +177,9 @@ export default function DevolucionCambioModal({
           productoId: prod._id,
           varianteId: v.varianteId || "",
           nombre: prod.nombre,
+          modelo: prod.modelo || undefined,
           color: v.color,
+          colorSecundario: v.colorSecundario || undefined,
           talla: v.talla,
           cantidad: 1,
           precioUnitario: precioVenta,
@@ -181,7 +214,7 @@ export default function DevolucionCambioModal({
         itemsDevueltos: seleccionados.map((i) => ({
           productoId: i.productoId,
           varianteId: i.varianteId,
-          nombre: i.nombre,
+          nombre: i.modelo ? `${i.nombre} (${i.modelo})` : i.nombre,
           color: i.color,
           talla: i.talla,
           cantidad: i.cantidadDevolver,
@@ -195,7 +228,7 @@ export default function DevolucionCambioModal({
             ? itemsEntregados.map((i) => ({
                 productoId: i.productoId,
                 varianteId: i.varianteId,
-                nombre: i.nombre,
+                nombre: i.modelo ? `${i.nombre} (${i.modelo})` : i.nombre,
                 color: i.color,
                 talla: i.talla,
                 cantidad: i.cantidad,
@@ -330,7 +363,14 @@ export default function DevolucionCambioModal({
 
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
-                        <p className="font-bold text-slate-900 dark:text-white text-xs sm:text-sm">{item.nombre}</p>
+                        <p className="font-bold text-slate-900 dark:text-white text-xs sm:text-sm">
+                          {item.nombre}
+                          {item.modelo && (
+                            <span className="ml-1.5 font-medium text-slate-500 dark:text-gray-400 text-[11px]">
+                              ({item.modelo})
+                            </span>
+                          )}
+                        </p>
                         <p className="font-black text-slate-900 dark:text-white text-xs">{formatMoney(item.precioUnitario)} c/u</p>
                       </div>
 
@@ -409,54 +449,119 @@ export default function DevolucionCambioModal({
               </h3>
 
               {/* Buscador de Producto en Catálogo */}
-              <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-800/80 p-3 space-y-2">
-                <input
-                  type="text"
-                  placeholder="Buscar prenda nueva por nombre o modelo..."
-                  value={busquedaProducto}
-                  onChange={(e) => setBusquedaProducto(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-900 p-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-cyan-400"
-                />
+              <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-800/80 p-3 space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      type="text"
+                      placeholder="Buscar prenda nueva por nombre, modelo, SKU o color..."
+                      value={busquedaProducto}
+                      onChange={(e) => setBusquedaProducto(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-900 p-2 pr-8 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-cyan-400"
+                    />
+                    {busquedaProducto && (
+                      <button
+                        type="button"
+                        onClick={() => setBusquedaProducto("")}
+                        aria-label="Limpiar búsqueda"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white text-xs"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                  <span className="shrink-0 text-[11px] text-slate-500 dark:text-gray-400">
+                    {productosFiltrados.length} de {productosCatalogo.length}
+                  </span>
+                </div>
 
-                {busquedaProducto.trim().length > 1 && (
-                  <div className="max-h-40 overflow-y-auto space-y-1">
-                    {productosCatalogo
-                      .filter((p) =>
-                        p.nombre.toLowerCase().includes(busquedaProducto.toLowerCase())
-                      )
-                      .slice(0, 5)
-                      .map((p) => (
+                {loadingCatalogo ? (
+                  <p className="text-xs text-slate-500 dark:text-gray-400 py-2 text-center">
+                    Cargando catálogo de productos...
+                  </p>
+                ) : productosFiltrados.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-gray-400 py-2 text-center">
+                    No se encontraron productos que coincidan con &quot;{busquedaProducto}&quot;.
+                  </p>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto space-y-1 pr-1">
+                    {productosFiltrados.map((p) => {
+                      const isSelected = productoSeleccionado?._id === p._id;
+                      const stockDisponibleTotal = (p.variantes || []).reduce(
+                        (acc, v) => acc + Math.max(0, Number(v.stockDisponible ?? v.stock ?? 0)),
+                        0
+                      );
+                      return (
                         <div
                           key={p._id}
-                          onClick={() => {
-                            setProductoSeleccionado(p);
-                            setBusquedaProducto("");
-                          }}
-                          className="flex items-center justify-between p-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-900/60 dark:hover:bg-slate-700 cursor-pointer text-xs text-slate-900 dark:text-white transition"
+                          onClick={() => setProductoSeleccionado(p)}
+                          className={`flex items-center justify-between gap-2 p-2 rounded-lg cursor-pointer text-xs transition border ${
+                            isSelected
+                              ? "bg-cyan-50 border-cyan-400 text-cyan-950 dark:bg-cyan-950/50 dark:border-cyan-500/60 dark:text-white"
+                              : "bg-slate-100 border-transparent hover:bg-slate-200 dark:bg-slate-900/60 dark:hover:bg-slate-700 text-slate-900 dark:text-white"
+                          }`}
                         >
-                          <span className="font-semibold">{p.nombre}</span>
-                          <span className="text-cyan-700 dark:text-cyan-400 font-bold">{formatMoney(p.precioVenta)}</span>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              <span className="font-semibold truncate">{p.nombre}</span>
+                              {p.modelo && (
+                                <span className="rounded bg-slate-200/80 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:text-cyan-200">
+                                  Modelo: {p.modelo}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-slate-500 dark:text-gray-400 mt-0.5">
+                              {p.sku ? `SKU: ${p.sku} • ` : ""}
+                              {(p.variantes || []).length} variantes • Stock disp.: {stockDisponibleTotal} u.
+                            </p>
+                          </div>
+                          <span className="shrink-0 text-cyan-700 dark:text-cyan-400 font-bold">
+                            {formatMoney(p.precioVenta)}
+                          </span>
                         </div>
-                      ))}
+                      );
+                    })}
                   </div>
                 )}
 
                 {productoSeleccionado && (
-                  <div className="p-2 rounded-lg bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 space-y-1">
-                    <p className="text-xs font-bold text-cyan-800 dark:text-cyan-300">
-                      Variantes de {productoSeleccionado.nombre}:
-                    </p>
+                  <div className="p-2.5 rounded-lg bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-cyan-800 dark:text-cyan-300">
+                        Variantes de {productoSeleccionado.nombre}
+                        {productoSeleccionado.modelo ? ` — Modelo: ${productoSeleccionado.modelo}` : ""}:
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setProductoSeleccionado(null)}
+                        className="text-[10px] text-slate-500 hover:text-slate-800 dark:text-gray-400 dark:hover:text-white"
+                      >
+                        Ocultar
+                      </button>
+                    </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {productoSeleccionado.variantes?.map((v) => (
-                        <button
-                          key={v.varianteId}
-                          type="button"
-                          onClick={() => handleAddVarianteCambio(productoSeleccionado, v.varianteId || "")}
-                          className="rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] text-slate-700 dark:text-gray-200 hover:bg-cyan-600 hover:text-white transition"
-                        >
-                          {v.color} - T.{v.talla} (Stock {v.stockDisponible ?? v.stock ?? 0}) +
-                        </button>
-                      ))}
+                      {productoSeleccionado.variantes?.map((v) => {
+                        const stockDisp = Number(v.stockDisponible ?? v.stock ?? 0);
+                        const sinStock = stockDisp <= 0;
+                        const precioVar = v.precioVenta || productoSeleccionado.precioVenta || 0;
+                        return (
+                          <button
+                            key={v.varianteId || `${v.color}-${v.talla}`}
+                            type="button"
+                            disabled={sinStock}
+                            onClick={() => handleAddVarianteCambio(productoSeleccionado, v.varianteId || "")}
+                            className={`rounded-lg border px-2 py-1 text-[11px] transition ${
+                              sinStock
+                                ? "border-slate-200 dark:border-white/5 bg-slate-100 dark:bg-slate-900/40 text-slate-400 dark:text-gray-500 cursor-not-allowed line-through"
+                                : "border-slate-200 dark:border-white/10 bg-white dark:bg-slate-800 text-slate-700 dark:text-gray-200 hover:bg-cyan-600 hover:text-white"
+                            }`}
+                          >
+                            {v.color}
+                            {v.colorSecundario ? ` / ${v.colorSecundario}` : ""} - T.{v.talla} (Stock {stockDisp})
+                            {precioVar !== productoSeleccionado.precioVenta ? ` • ${formatMoney(precioVar)}` : ""} +
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -472,8 +577,14 @@ export default function DevolucionCambioModal({
                     >
                       <div>
                         <span className="font-semibold text-slate-900 dark:text-white">{it.nombre}</span>
+                        {it.modelo && (
+                          <span className="ml-1.5 text-[11px] font-medium text-cyan-700 dark:text-cyan-300">
+                            ({it.modelo})
+                          </span>
+                        )}
                         <span className="text-slate-500 dark:text-gray-400 ml-2">
-                          {it.color} • Talla {it.talla} ({it.cantidad} u.)
+                          {it.color}
+                          {it.colorSecundario ? ` / ${it.colorSecundario}` : ""} • Talla {it.talla} ({it.cantidad} u.)
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
