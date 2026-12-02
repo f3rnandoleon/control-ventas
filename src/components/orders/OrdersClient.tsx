@@ -8,6 +8,7 @@ import {
   ORDER_STATUS_LABELS,
   PAYMENT_STATUS_LABELS,
   DELIVERY_METHOD_LABELS,
+  getOrderChannelMeta,
 } from "@/constants/statusLabels";
 
 const FILTER_TABS = [
@@ -67,6 +68,26 @@ export default function OrdersClient() {
       fetchPedidos();
     } catch {
       toast.error("Error al confirmar el pedido");
+    }
+  };
+
+  const handleConfirmPayment = async (pedidoId: string) => {
+    if (!confirm("¿Confirmar que el pago QR fue recibido? Se descontará el stock reservado y se registrará el ingreso.")) {
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/pedidos/${pedidoId}/confirm-payment`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        throw new Error(err?.message || "Falló confirmación de pago");
+      }
+      toast.success("Pago confirmado y stock descontado");
+      fetchPedidos();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error al confirmar el pago");
     }
   };
 
@@ -260,14 +281,24 @@ export default function OrdersClient() {
                   </td>
                 </tr>
               ) : (
-                paginatedOrders.map((order) => (
+                paginatedOrders.map((order) => {
+                  const canalMeta = getOrderChannelMeta(order.canal);
+                  return (
                   <tr
                     key={order._id}
                     className="border-t transition-colors hover:bg-white/5"
                     style={{ borderColor: "var(--border)" }}
                   >
                     <td className="px-6 py-4">
-                      <div className="font-medium text-primary">{order.numeroPedido}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-primary">{order.numeroPedido}</span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${canalMeta.className}`}
+                        >
+                          <span>{canalMeta.icon}</span>
+                          <span>{canalMeta.label}</span>
+                        </span>
+                      </div>
                       <div className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
                         {new Intl.DateTimeFormat("es-BO", {
                           day: "2-digit",
@@ -372,6 +403,15 @@ export default function OrdersClient() {
                           </button>
                         )}
 
+                        {order.estadoPedido === "PENDING_PAYMENT" && order.estadoPago !== "PAID" && order.metodoPago === "QR" && (
+                          <button
+                            onClick={() => handleConfirmPayment(order._id)}
+                            className="inline-flex items-center justify-center rounded bg-emerald-100 px-3 py-1.5 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-400 dark:hover:bg-emerald-500/30"
+                          >
+                            Confirmar Pago QR
+                          </button>
+                        )}
+
                         {order.estadoPedido === "CONFIRMED" && order.estadoPago !== "PAID" && (
                           <button
                             onClick={() => handleConfirmCash(order._id)}
@@ -401,7 +441,8 @@ export default function OrdersClient() {
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

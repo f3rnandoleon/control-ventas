@@ -108,6 +108,9 @@ export const createPedidoSchema = z.object({
     .default(0)
     .optional(),
   sucursalId: optionalObjectIdSchema,
+  clienteNombre: z.string().trim().max(120).optional(),
+  clienteTelefono: z.string().trim().max(30).optional(),
+  notas: z.string().trim().max(500).optional(),
 });
 
 export type CreatePedidoInput = z.infer<typeof createPedidoSchema>;

@@ -5,9 +5,18 @@ import {
   updatePedidoEntregaSchema,
 } from "../../../schemas/pedido.schema";
 
-export const POS_SALE_CHANNELS = ["APP_QR", "TIENDA"] as const;
+export const DIRECT_POS_CHANNELS = ["APP_QR", "TIENDA"] as const;
+export const SOCIAL_POS_CHANNELS = ["FACEBOOK", "TIKTOK"] as const;
+export const POS_SALE_CHANNELS = [
+  ...DIRECT_POS_CHANNELS,
+  ...SOCIAL_POS_CHANNELS,
+] as const;
 
 export type PosSaleChannel = (typeof POS_SALE_CHANNELS)[number];
+
+export function isSocialPosChannel(channel: string): boolean {
+  return (SOCIAL_POS_CHANNELS as readonly string[]).includes(channel);
+}
 
 export const posSaleDeliverySchema = updatePedidoEntregaSchema.superRefine(
   (delivery, ctx) => {
@@ -100,11 +109,22 @@ export const posSaleDeliverySchema = updatePedidoEntregaSchema.superRefine(
   }
 );
 
+const optionalTrimmedText = (max: number) =>
+  z.preprocess(
+    (val) => {
+      if (typeof val !== "string") return val;
+      const trimmed = val.trim();
+      return trimmed === "" ? undefined : trimmed;
+    },
+    z.string().max(max).optional()
+  );
+
 export const createPosSaleSchemaShared = z.object({
   items: z
     .array(createPedidoItemSchema)
     .min(1, "Debe agregar al menos un producto a la venta"),
   metodoPago: metodoPagoSchema,
+  canal: z.enum(POS_SALE_CHANNELS).optional(),
   descuento: z
     .number()
     .nonnegative("El descuento no puede ser negativo")
@@ -112,13 +132,20 @@ export const createPosSaleSchemaShared = z.object({
     .optional(),
   delivery: posSaleDeliverySchema.optional(),
   sucursalId: z.string().trim().optional(),
+  clienteNombre: optionalTrimmedText(120),
+  clienteTelefono: optionalTrimmedText(30),
+  notas: optionalTrimmedText(500),
 });
 
 export type CreatePosSaleInputShared = z.infer<typeof createPosSaleSchemaShared>;
 
 export function resolvePosSaleChannel(
-  delivery: CreatePosSaleInputShared["delivery"]
+  delivery: CreatePosSaleInputShared["delivery"],
+  requestedChannel?: PosSaleChannel
 ): PosSaleChannel {
+  if (requestedChannel && POS_SALE_CHANNELS.includes(requestedChannel)) {
+    return requestedChannel;
+  }
   return delivery ? "APP_QR" : "TIENDA";
 }
 
@@ -126,5 +153,8 @@ export function buildPosSalesFilter(vendedorId: string) {
   return {
     vendedor: vendedorId,
     canal: { $in: [...POS_SALE_CHANNELS] },
+    estadoPago: "PAID",
+    estadoReservaStock: "CONSUMED",
+    estadoPedido: { $ne: "CANCELLED" },
   };
 }

@@ -18,7 +18,7 @@ export interface Entrega {
   numeroPedido: string;
   cliente?: string | null;
   vendedor?: string | null;
-  canal: "WEB" | "APP_QR" | "TIENDA";
+  canal: "WEB" | "APP_QR" | "TIENDA" | "WHATSAPP" | "FACEBOOK" | "TIKTOK";
   metodo: MetodoEntrega;
   estado: EstadoEntrega;
   puntoRecojo?: string | null;

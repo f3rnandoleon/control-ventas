@@ -1,6 +1,12 @@
 import type { PromocionAplicadaSnapshot } from "@/types/promocion";
 
-export type CanalPedido = "WEB" | "APP_QR" | "TIENDA" | "WHATSAPP";
+export type CanalPedido =
+  | "WEB"
+  | "APP_QR"
+  | "TIENDA"
+  | "WHATSAPP"
+  | "FACEBOOK"
+  | "TIKTOK";
 export type EstadoPedido =
   | "PENDING_PAYMENT"
   | "CONFIRMED"

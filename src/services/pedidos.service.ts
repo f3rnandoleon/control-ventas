@@ -1,7 +1,7 @@
-import { CreatePedidoInput } from "@/schemas/pedido.schema";
+import { CreatePosSaleInput } from "@/schemas/pos.schema";
 import { Pedido } from "@/types/pedido";
 
-export async function createVenta(data: CreatePedidoInput) {
+export async function createVenta(data: CreatePosSaleInput) {
   const res = await fetch("/api/pos/sales", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

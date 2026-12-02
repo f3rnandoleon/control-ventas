@@ -6,6 +6,7 @@ import {
 } from "@/middleware/validate.middleware";
 import { createPosSaleSchema } from "@/schemas/pos.schema";
 import { createPosSale } from "@/modules/pos/application/pos.service";
+import { isSocialPosChannel } from "@/modules/pos/domain/pos-sale.shared";
 import { handleRouteError } from "@/shared/http/handleRouteError";
 
 export const runtime = "nodejs";
@@ -25,10 +26,13 @@ export async function POST(request: Request) {
     }
 
     const pedido = await createPosSale(userAuth, validation.data);
+    const isSocialReservation = isSocialPosChannel(pedido.canal);
 
     return NextResponse.json(
       {
-        message: "Venta POS registrada correctamente",
+        message: isSocialReservation
+          ? "Pedido reservado pendiente de pago"
+          : "Venta POS registrada correctamente",
         pedido,
       },
       { status: 201 }

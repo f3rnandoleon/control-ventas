@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { Pedido } from "@/types/pedido";
 import CloudinaryImage from "@/components/ui/CloudinaryImage";
 import ColorSwatch from "@/components/ui/ColorSwatch";
+import { getOrderChannelMeta } from "@/constants/statusLabels";
 
 export default function VentaCard({
   venta,
@@ -16,6 +17,7 @@ export default function VentaCard({
 
   const clienteNombre =
     venta.snapshotCliente?.nombreCompleto ||
+    venta.datosClienteInvitado?.nombreCompleto ||
     venta.cliente?.nombreCompleto ||
     "Venta mostrador";
 
@@ -38,35 +40,7 @@ export default function VentaCard({
         minute: "2-digit",
       });
 
-  // Badge de canal
-  const canalConfig: Record<string, { label: string; icon: string; className: string }> = {
-    TIENDA: {
-      label: "Tienda",
-      icon: "🏬",
-      className: "bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-500/30",
-    },
-    WEB: {
-      label: "Web",
-      icon: "🌐",
-      className: "bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-500/30",
-    },
-    WHATSAPP: {
-      label: "WhatsApp",
-      icon: "💬",
-      className: "bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-500/30",
-    },
-    APP_QR: {
-      label: "App QR",
-      icon: "📱",
-      className: "bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-500/30",
-    },
-  };
-
-  const canalInfo = canalConfig[venta.canal] || {
-    label: venta.canal || "Venta",
-    icon: "🛒",
-    className: "bg-slate-100 text-slate-700 border-slate-200 dark:bg-white/10 dark:text-gray-300 dark:border-white/10",
-  };
+  const canalInfo = getOrderChannelMeta(venta.canal);
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-900/70 p-4 shadow-sm hover:shadow-md transition-all space-y-3.5">

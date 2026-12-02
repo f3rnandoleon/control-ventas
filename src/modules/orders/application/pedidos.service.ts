@@ -7,11 +7,13 @@ import Pedido from "@/models/pedido";
 import Producto from "@/models/producto";
 import User from "@/models/user";
 import Sucursal from "@/models/sucursal";
+import NivelStock from "@/models/nivelStock";
 import TransaccionPago from "@/models/transaccionPago";
 import {
     getDefaultWarehouseId,
     getWebDispatchBranchId,
     getAvailableWebStockForVariant,
+    getAvailableStockInBranch,
 } from "@/modules/inventory/application/branch-stock.service";
 import {
     resolveDefaultAccountForPayment,
@@ -1167,6 +1169,165 @@ export async function crearPedidoDesdeCarrito(
     return pedido;
 }
 
+async function resolveSaleBranchId(
+    actorId: string,
+    requestedSucursalId?: string,
+    session?: mongoose.ClientSession
+): Promise<mongoose.Types.ObjectId> {
+    if (requestedSucursalId && mongoose.Types.ObjectId.isValid(requestedSucursalId)) {
+        return new mongoose.Types.ObjectId(requestedSucursalId);
+    }
+    const user = await User.findById(actorId).session(session ?? null);
+    if (user?.sucursalAsignadaId) {
+        return user.sucursalAsignadaId as mongoose.Types.ObjectId;
+    }
+    return getDefaultWarehouseId(session);
+}
+
+async function prepareDirectOrSocialItems(
+    params: {
+        items: CreatePedidoInput["items"];
+        descuento?: number;
+        stockMode: "CONSUME" | "RESERVE";
+        actorId: string;
+        sucursalId: mongoose.Types.ObjectId;
+        canal: CreatePedidoInput["canal"];
+    },
+    session: mongoose.ClientSession
+) {
+    let subtotal = 0;
+    const rawItemsProcesados = [];
+
+    for (const item of params.items) {
+        const producto = await Producto.findById(item.productoId).session(session);
+        if (!producto) throw new AppError("Producto no encontrado", 404);
+
+        const variante = findVariantByIdentity(producto.variantes as Variante[], {
+            varianteId: item.varianteId,
+            color: item.color,
+            colorSecundario: item.colorSecundario,
+            talla: item.talla,
+        });
+
+        if (!variante) throw new AppError("Variante no encontrada", 404);
+        if (getAvailableStockForVariant(variante) < item.cantidad) {
+            throw new AppError("Stock insuficiente", 400);
+        }
+
+        if (params.stockMode === "CONSUME") {
+            await consumeStockForSale(
+                {
+                    producto,
+                    variante,
+                    cantidad: item.cantidad,
+                    userId: params.actorId,
+                    sucursalId: params.sucursalId,
+                    motivo: `Venta directa ${params.canal}`,
+                    referencia: "VENTA_DIRECTA",
+                },
+                session
+            );
+        } else {
+            const varId = variante.varianteId || String((variante as unknown as { _id?: unknown })._id || "");
+            const hasTrackedBranchStock = varId
+                ? await NivelStock.exists({ productoId: producto._id }).session(session)
+                : null;
+            if (hasTrackedBranchStock) {
+                const branchAvailable = await getAvailableStockInBranch(
+                    params.sucursalId,
+                    varId,
+                    session
+                );
+                if (branchAvailable < item.cantidad) {
+                    throw new AppError(
+                        `Stock insuficiente en esta sucursal para ${producto.nombre} (${variante.color} - ${variante.talla})`,
+                        400
+                    );
+                }
+            }
+
+            await reserveStockForOrder(
+                {
+                    producto,
+                    variante,
+                    cantidad: item.cantidad,
+                    sucursalId: params.sucursalId,
+                },
+                session
+            );
+        }
+
+        const pricing = getVariantPricing(producto, variante);
+        const precioUnitario = pricing.precioVenta;
+        const precioCosto = pricing.precioCosto;
+        const totalLinea = roundMoney(precioUnitario * item.cantidad);
+
+        subtotal = roundMoney(subtotal + totalLinea);
+
+        rawItemsProcesados.push({
+            productoId: producto._id,
+            variante: {
+                varianteId: variante.varianteId,
+                color: variante.color,
+                colorSecundario: variante.colorSecundario,
+                talla: variante.talla,
+                codigoBarra: variante.codigoBarra,
+                qrCode: variante.qrCode,
+            },
+            productoSnapshot: {
+                nombre: producto.nombre,
+                modelo: producto.modelo,
+                sku: producto.sku,
+                imagen: variante.imagenes?.[0] || producto.imagenes?.[0],
+            },
+            cantidad: item.cantidad,
+            precioUnitario,
+            totalLinea,
+            precioCosto,
+        });
+    }
+
+    const descuentoAplicado = roundMoney(
+        Math.min(Math.max(0, Number(params.descuento || 0)), subtotal)
+    );
+    let descuentoAsignado = 0;
+    const itemsProcesados = rawItemsProcesados.map((item, idx) => {
+        const isLast = idx === rawItemsProcesados.length - 1;
+        const descuentoProrrateado =
+            descuentoAplicado <= 0 || subtotal <= 0
+                ? 0
+                : isLast
+                    ? roundMoney(Math.min(item.totalLinea, descuentoAplicado - descuentoAsignado))
+                    : roundMoney(
+                        Math.min(item.totalLinea, (descuentoAplicado * item.totalLinea) / subtotal)
+                      );
+        descuentoAsignado = roundMoney(descuentoAsignado + descuentoProrrateado);
+        const totalLineaNeto = roundMoney(Math.max(0, item.totalLinea - descuentoProrrateado));
+        const costoLinea = roundMoney(item.precioCosto * item.cantidad);
+        const ganancia = roundMoney(totalLineaNeto - costoLinea);
+
+        return {
+            ...item,
+            descuentoProrrateado,
+            totalLineaNeto,
+            ganancia,
+        };
+    });
+
+    const total = roundMoney(Math.max(0, subtotal - descuentoAplicado));
+    const gananciaTotal = roundMoney(
+        itemsProcesados.reduce((sum, item) => sum + item.ganancia, 0)
+    );
+
+    return {
+        itemsProcesados,
+        subtotal,
+        descuentoAplicado,
+        total,
+        gananciaTotal,
+    };
+}
+
 export async function crearVentaDirecta(
     actor: { id: string; rol: "ADMIN" | "VENDEDOR" },
     payload: CreatePedidoInput
@@ -1174,18 +1335,7 @@ export async function crearVentaDirecta(
     await connectDB();
 
     return runInTransaction(async (session) => {
-        // Determinar sucursal: payload -> usuario asignado -> almacén por defecto
-        let targetSucursalId: mongoose.Types.ObjectId;
-        if (payload.sucursalId && mongoose.Types.ObjectId.isValid(payload.sucursalId)) {
-            targetSucursalId = new mongoose.Types.ObjectId(payload.sucursalId);
-        } else {
-            const user = await User.findById(actor.id).session(session);
-            if (user?.sucursalAsignadaId) {
-                targetSucursalId = user.sucursalAsignadaId as mongoose.Types.ObjectId;
-            } else {
-                targetSucursalId = await getDefaultWarehouseId(session);
-            }
-        }
+        const targetSucursalId = await resolveSaleBranchId(actor.id, payload.sucursalId, session);
 
         // Si la venta es de mostrador (POS), validar obligatoriedad de sesión de caja abierta según configuración de sucursal
         if (payload.canal === "TIENDA" || payload.canal === "APP_QR") {
@@ -1203,95 +1353,22 @@ export async function crearVentaDirecta(
             }
         }
 
-        let subtotal = 0;
-        const rawItemsProcesados = [];
-
-        for (const item of payload.items) {
-            const producto = await Producto.findById(item.productoId).session(session);
-            if (!producto) throw new AppError(`Producto no encontrado`, 404);
-
-            const variante = findVariantByIdentity(producto.variantes as Variante[], {
-                varianteId: item.varianteId,
-                color: item.color,
-                colorSecundario: item.colorSecundario,
-                talla: item.talla,
-            });
-
-            if (!variante) throw new AppError(`Variante no encontrada`, 404);
-            if (getAvailableStockForVariant(variante) < item.cantidad) {
-                throw new AppError(`Stock insuficiente`, 400);
-            }
-
-            await consumeStockForSale({
-                producto,
-                variante,
-                cantidad: item.cantidad,
-                userId: actor.id,
+        const {
+            itemsProcesados,
+            subtotal,
+            descuentoAplicado,
+            total,
+            gananciaTotal,
+        } = await prepareDirectOrSocialItems(
+            {
+                items: payload.items,
+                descuento: payload.descuento,
+                stockMode: "CONSUME",
+                actorId: actor.id,
                 sucursalId: targetSucursalId,
-                motivo: `Venta directa ${payload.canal}`,
-                referencia: "VENTA_DIRECTA"
-            }, session);
-
-            const pricing = getVariantPricing(producto, variante);
-            const precioUnitario = pricing.precioVenta;
-            const precioCosto = pricing.precioCosto;
-            const totalLinea = roundMoney(precioUnitario * item.cantidad);
-
-            subtotal = roundMoney(subtotal + totalLinea);
-
-            rawItemsProcesados.push({
-                productoId: producto._id,
-                variante: {
-                    varianteId: variante.varianteId,
-                    color: variante.color,
-                    colorSecundario: variante.colorSecundario,
-                    talla: variante.talla,
-                    codigoBarra: variante.codigoBarra,
-                    qrCode: variante.qrCode,
-                },
-                productoSnapshot: {
-                    nombre: producto.nombre,
-                    modelo: producto.modelo,
-                    sku: producto.sku,
-                    imagen: variante.imagenes?.[0] || producto.imagenes?.[0],
-                },
-                cantidad: item.cantidad,
-                precioUnitario,
-                totalLinea,
-                precioCosto,
-            });
-        }
-
-        const descuentoAplicado = roundMoney(
-            Math.min(Math.max(0, Number(payload.descuento || 0)), subtotal)
-        );
-        let descuentoAsignado = 0;
-        const itemsProcesados = rawItemsProcesados.map((item, idx) => {
-            const isLast = idx === rawItemsProcesados.length - 1;
-            const descuentoProrrateado =
-                descuentoAplicado <= 0 || subtotal <= 0
-                    ? 0
-                    : isLast
-                        ? roundMoney(Math.min(item.totalLinea, descuentoAplicado - descuentoAsignado))
-                        : roundMoney(
-                            Math.min(item.totalLinea, (descuentoAplicado * item.totalLinea) / subtotal)
-                          );
-            descuentoAsignado = roundMoney(descuentoAsignado + descuentoProrrateado);
-            const totalLineaNeto = roundMoney(Math.max(0, item.totalLinea - descuentoProrrateado));
-            const costoLinea = roundMoney(item.precioCosto * item.cantidad);
-            const ganancia = roundMoney(totalLineaNeto - costoLinea);
-
-            return {
-                ...item,
-                descuentoProrrateado,
-                totalLineaNeto,
-                ganancia,
-            };
-        });
-
-        const total = roundMoney(Math.max(0, subtotal - descuentoAplicado));
-        const gananciaTotal = roundMoney(
-            itemsProcesados.reduce((sum, item) => sum + item.ganancia, 0)
+                canal: payload.canal,
+            },
+            session
         );
 
         const pedido = await pedidosRepository.create({
@@ -1364,6 +1441,130 @@ export async function crearVentaDirecta(
                 sucursalId: targetSucursalId.toString(),
             }
         }, session);
+
+        return pedido;
+    });
+}
+
+export async function crearPedidoReservaSocial(
+    actor: { id: string; rol: "ADMIN" | "VENDEDOR" },
+    payload: CreatePedidoInput
+) {
+    await connectDB();
+
+    if (payload.items.length > 0) {
+        await releaseExpiredReservationsForProductIds(
+            payload.items.map((item) => item.productoId)
+        );
+    }
+
+    const reservationMinutes =
+        payload.metodoPago === "QR" ? getWebReservationMinutes() : 60 * 48;
+
+    return runInTransaction(async (session) => {
+        const targetSucursalId = await resolveSaleBranchId(actor.id, payload.sucursalId, session);
+
+        const {
+            itemsProcesados,
+            subtotal,
+            descuentoAplicado,
+            total,
+            gananciaTotal,
+        } = await prepareDirectOrSocialItems(
+            {
+                items: payload.items,
+                descuento: payload.descuento,
+                stockMode: "RESERVE",
+                actorId: actor.id,
+                sucursalId: targetSucursalId,
+                canal: payload.canal,
+            },
+            session
+        );
+
+        const defaultCustomerLabel =
+            payload.canal === "FACEBOOK" ? "Cliente Facebook" : "Cliente TikTok";
+        const nombreCliente = payload.clienteNombre?.trim() || defaultCustomerLabel;
+        const telefonoCliente = payload.clienteTelefono?.trim() || null;
+        const notasPedido = payload.notas?.trim() || null;
+        const prefix = payload.canal === "FACEBOOK" ? "FB" : "TT";
+
+        const pedido = await pedidosRepository.create(
+            {
+                numeroPedido: createPedidoNumber(prefix),
+                canal: payload.canal,
+                sucursalId: targetSucursalId,
+                estadoPedido: "PENDING_PAYMENT",
+                estadoPago: "PENDING",
+                estadoEntrega: "PENDING",
+                estadoReservaStock: "RESERVED",
+                reservadoEn: new Date(),
+                reservaExpiraEn: createReservationExpirationDate(reservationMinutes),
+                metodoPago: payload.metodoPago,
+                cliente: null,
+                vendedor: actor.id,
+                snapshotCliente: {
+                    usuarioId: null,
+                    nombreCompleto: nombreCliente,
+                    email: null,
+                    telefono: telefonoCliente,
+                    tipoDocumento: null,
+                    numeroDocumento: null,
+                },
+                ...(payload.clienteNombre?.trim() || telefonoCliente
+                    ? {
+                        datosClienteInvitado: {
+                            nombreCompleto: nombreCliente,
+                            telefono: telefonoCliente || "",
+                            email: null,
+                            ci: null,
+                            origen: payload.canal,
+                        },
+                    }
+                    : {}),
+                items: itemsProcesados,
+                subtotal,
+                descuento: descuentoAplicado,
+                total,
+                gananciaTotal,
+                notas: notasPedido,
+            },
+            session
+        );
+
+        await syncFulfillmentForOrder(pedido, session);
+
+        const numeroPago = generateOrderedId("PAGO");
+        const nuevaTransaccion = new TransaccionPago({
+            numeroPago,
+            pedidoId: pedido._id,
+            cliente: null,
+            metodoPago: payload.metodoPago,
+            monto: pedido.total,
+            estado: "PENDING",
+        });
+        await nuevaTransaccion.save({ session });
+
+        await recordAuditEventSafe(
+            {
+                accion: "PEDIDO_SOCIAL_RESERVA_CREADA",
+                tipoEntidad: "PEDIDO",
+                idEntidad: pedido._id.toString(),
+                idActor: actor.id,
+                rolActor: actor.rol,
+                estado: "SUCCESS",
+                metadata: {
+                    subtotal,
+                    descuento: descuentoAplicado,
+                    total: pedido.total,
+                    gananciaTotal,
+                    canal: pedido.canal,
+                    metodoPago: payload.metodoPago,
+                    sucursalId: targetSucursalId.toString(),
+                },
+            },
+            session
+        );
 
         return pedido;
     });

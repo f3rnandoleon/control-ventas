@@ -2,9 +2,14 @@ import mongoose from "mongoose";
 import { connectDB } from "@/libs/mongodb";
 import Pedido from "@/models/pedido";
 import { findCatalogProductByCode } from "@/modules/catalog/application/catalog.service";
-import { crearVentaDirecta } from "@/modules/orders/application/pedidos.service";
+import {
+  crearPedidoReservaSocial,
+  crearVentaDirecta,
+} from "@/modules/orders/application/pedidos.service";
+import { buildRecognizedSalesMatch } from "@/modules/orders/domain/recognized-sales";
 import {
   buildPosSalesFilter,
+  isSocialPosChannel,
   POS_SALE_CHANNELS,
   resolvePosSaleChannel,
 } from "@/modules/pos/domain/pos-sale.shared";
@@ -54,11 +59,20 @@ export async function createPosSale(
   input: CreatePosSaleInput
 ) {
   assertStaff(actor);
-  const { delivery, sucursalId, ...saleData } = input;
+  const { delivery, sucursalId, canal: requestedChannel, ...saleData } = input;
+  const canal = resolvePosSaleChannel(delivery, requestedChannel);
+
+  if (isSocialPosChannel(canal)) {
+    return crearPedidoReservaSocial(actor, {
+      ...saleData,
+      canal,
+      sucursalId,
+    });
+  }
 
   return crearVentaDirecta(actor, {
     ...saleData,
-    canal: resolvePosSaleChannel(delivery),
+    canal,
     sucursalId,
   });
 }
@@ -79,10 +93,10 @@ export async function getMyPosSummary(actor: SalesActor) {
   const sellerId = new mongoose.Types.ObjectId(actor.id);
   const [summary] = await Pedido.aggregate([
     {
-      $match: {
+      $match: buildRecognizedSalesMatch({
         vendedor: sellerId,
         canal: { $in: [...POS_SALE_CHANNELS] },
-      },
+      }),
     },
     {
       $group: {

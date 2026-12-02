@@ -53,7 +53,14 @@ export const metodoPagoSchema = z.enum(["EFECTIVO", "QR"]);
 /**
  * Tipos de venta
  */
-export const tipoVentaSchema = z.enum(["WEB", "APP_QR", "TIENDA"]);
+export const tipoVentaSchema = z.enum([
+  "WEB",
+  "APP_QR",
+  "TIENDA",
+  "WHATSAPP",
+  "FACEBOOK",
+  "TIKTOK",
+]);
 
 /**
  * Estados de venta

@@ -5,6 +5,7 @@ import { Pedido } from "@/types/pedido";
 import DevolucionCambioModal from "@/components/ventas/DevolucionCambioModal";
 import CloudinaryImage from "@/components/ui/CloudinaryImage";
 import ColorSwatch from "@/components/ui/ColorSwatch";
+import { getOrderChannelMeta } from "@/constants/statusLabels";
 
 export default function VentaDetalleModal({
   Pedido,
@@ -24,8 +25,11 @@ export default function VentaDetalleModal({
 
   const clienteNombre =
     Pedido.snapshotCliente?.nombreCompleto ||
+    Pedido.datosClienteInvitado?.nombreCompleto ||
     Pedido.cliente?.nombreCompleto ||
     "Venta mostrador";
+
+  const canalMeta = getOrderChannelMeta(Pedido.canal);
 
   const fechaObj = new Date(Pedido.createdAt);
   const fechaStr = isNaN(fechaObj.getTime())
@@ -105,7 +109,10 @@ export default function VentaDetalleModal({
                 {Pedido.vendedor?.nombreCompleto || "Venta mostrador / Sin vendedor"}
               </p>
               <p className="text-slate-500 dark:text-gray-400">
-                Canal: <span className="font-semibold">{Pedido.canal}</span>
+                Canal:{" "}
+                <span className="font-semibold">
+                  {canalMeta.icon} {canalMeta.label}
+                </span>
               </p>
               {Pedido.notas && (
                 <p className="text-amber-600 dark:text-amber-400 text-[11px]">

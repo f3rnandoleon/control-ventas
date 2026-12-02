@@ -8,7 +8,8 @@ import {
   ORDER_STATUS_LABELS, 
   PAYMENT_STATUS_LABELS, 
   FULFILLMENT_STATUS_LABELS,
-  DELIVERY_METHOD_LABELS
+  DELIVERY_METHOD_LABELS,
+  getOrderChannelMeta,
 } from "@/constants/statusLabels";
 
 interface OrderDetailModalProps {
@@ -20,6 +21,8 @@ export default function OrderDetailModal({ Pedido, onClose }: OrderDetailModalPr
   const [modalDevolucionOpen, setModalDevolucionOpen] = useState(false);
 
   if (!Pedido) return null;
+
+  const canalMeta = getOrderChannelMeta(Pedido.canal);
 
   const rawPhone = Pedido.snapshotCliente?.telefono?.replace(/[^0-9]/g, "") || "";
   const cleanPhone = rawPhone.length === 8 ? `591${rawPhone}` : rawPhone;
@@ -33,9 +36,17 @@ export default function OrderDetailModal({ Pedido, onClose }: OrderDetailModalPr
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
       <div className="bg-white dark:bg-slate-900 w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800">
         <div className="sticky top-0 bg-white dark:bg-slate-900 px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center z-10">
-          <h2 className="text-xl font-bold text-slate-800 dark:text-white">
-            Detalles del Pedido: <span className="text-indigo-600 dark:text-indigo-400">{Pedido.numeroPedido}</span>
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-xl font-bold text-slate-800 dark:text-white">
+              Detalles del Pedido: <span className="text-indigo-600 dark:text-indigo-400">{Pedido.numeroPedido}</span>
+            </h2>
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-bold ${canalMeta.className}`}
+            >
+              <span>{canalMeta.icon}</span>
+              <span>{canalMeta.label}</span>
+            </span>
+          </div>
           <button
             onClick={onClose}
             className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
@@ -189,6 +200,16 @@ export default function OrderDetailModal({ Pedido, onClose }: OrderDetailModalPr
                   ))}
                 </tbody>
                 <tfoot className="bg-slate-50 dark:bg-slate-800/80">
+                  {Pedido.descuento > 0 && (
+                    <tr className="border-b border-slate-200 dark:border-slate-700">
+                      <td colSpan={3} className="px-4 py-2 text-right text-xs font-semibold text-amber-600 dark:text-amber-400 uppercase tracking-tight">
+                        Descuento aplicado
+                      </td>
+                      <td className="px-4 py-2 text-right text-sm font-bold text-amber-600 dark:text-amber-400 tabular-nums">
+                        - Bs {Number(Pedido.descuento).toFixed(2)}
+                      </td>
+                    </tr>
+                  )}
                   <tr>
                     <td colSpan={3} className="px-4 py-3 text-right font-semibold text-slate-500 uppercase tracking-tight">Total Pedido</td>
                     <td className="px-4 py-3 text-right font-bold text-lg text-indigo-600 dark:text-indigo-400 tabular-nums">

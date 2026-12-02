@@ -104,7 +104,7 @@ const pedidoSchema = new Schema(
     },
     canal: {
       type: String,
-      enum: ["WEB", "APP_QR", "TIENDA", "WHATSAPP"],
+      enum: ["WEB", "APP_QR", "TIENDA", "WHATSAPP", "FACEBOOK", "TIKTOK"],
       required: true,
     },
     estadoPedido: {

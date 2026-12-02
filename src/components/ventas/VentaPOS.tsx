@@ -7,7 +7,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import CloudinaryImage from "@/components/ui/CloudinaryImage";
 import CajaPosWidget from "@/components/pos/CajaPosWidget";
-import { createPedidoSchema } from "@/schemas/pedido.schema";
+import { createPosSaleSchema } from "@/schemas/pos.schema";
 import { createVenta } from "@/services/pedidos.service";
 import { getSucursales } from "@/services/sucursales.service";
 import type { Producto } from "@/types/producto";
@@ -16,10 +16,45 @@ import { useAuth } from "@/context/AuthContext";
 import { getVarianteImagenPrincipal } from "@/utils/varianteImagen";
 import { getVariantPricing, formatProductPriceDisplay } from "@/utils/pricing";
 
-type VentaFormValues = z.input<typeof createPedidoSchema>;
-type VentaFormSubmitValues = z.output<typeof createPedidoSchema>;
+type VentaFormValues = z.input<typeof createPosSaleSchema>;
+type VentaFormSubmitValues = z.output<typeof createPosSaleSchema>;
 type VentaFormItem = VentaFormValues["items"][number];
 type VentaVariant = Producto["variantes"][number];
+type VentaMode = "TIENDA" | "FACEBOOK" | "TIKTOK";
+
+const POS_MODES: Array<{
+  value: VentaMode;
+  label: string;
+  shortLabel: string;
+  icon: string;
+  hint: string;
+  activeClass: string;
+}> = [
+  {
+    value: "TIENDA",
+    label: "Mostrador",
+    shortLabel: "Mostrador",
+    icon: "🏬",
+    hint: "Venta inmediata en tienda",
+    activeClass: "border-blue-500 bg-blue-600 text-white shadow-sm",
+  },
+  {
+    value: "FACEBOOK",
+    label: "Facebook / Marketplace",
+    shortLabel: "Facebook",
+    icon: "📘",
+    hint: "Reserva pendiente de pago",
+    activeClass: "border-indigo-500 bg-indigo-600 text-white shadow-sm",
+  },
+  {
+    value: "TIKTOK",
+    label: "TikTok",
+    shortLabel: "TikTok",
+    icon: "🎵",
+    hint: "Reserva pendiente de pago",
+    activeClass: "border-fuchsia-500 bg-fuchsia-600 text-white shadow-sm",
+  },
+];
 
 const getStockEnSucursal = (variant: VentaVariant, targetSucursalId?: string): number => {
   if (targetSucursalId && variant.sucursalesStock && variant.sucursalesStock.length > 0) {
@@ -117,12 +152,15 @@ export default function VentaPOS({
     reset,
     formState: { isSubmitting },
   } = useForm<VentaFormValues, unknown, VentaFormSubmitValues>({
-    resolver: zodResolver(createPedidoSchema),
+    resolver: zodResolver(createPosSaleSchema),
     defaultValues: {
       items: [],
       metodoPago: "EFECTIVO",
       canal: "TIENDA",
       descuento: 0,
+      clienteNombre: "",
+      clienteTelefono: "",
+      notas: "",
     },
     mode: "onChange",
   });
@@ -134,6 +172,20 @@ export default function VentaPOS({
   const [listaCompleta, setListaCompleta] = useState(false);
   const [tipoDescuento, setTipoDescuento] = useState<"BS" | "PORCENTAJE">("BS");
   const [valorDescuento, setValorDescuento] = useState<number>(0);
+
+  const watchedCanal = watch("canal");
+  const canalActivo: VentaMode =
+    watchedCanal === "FACEBOOK" || watchedCanal === "TIKTOK" ? watchedCanal : "TIENDA";
+  const isSocialMode = canalActivo === "FACEBOOK" || canalActivo === "TIKTOK";
+  const metodoPagoActivo = watch("metodoPago") ?? "EFECTIVO";
+  const activeModeMeta = POS_MODES.find((m) => m.value === canalActivo) || POS_MODES[0];
+
+  const handleModeChange = (nextMode: VentaMode) => {
+    setValue("canal", nextMode, { shouldValidate: true });
+    setValue("metodoPago", nextMode === "TIENDA" ? "EFECTIVO" : "QR", {
+      shouldValidate: true,
+    });
+  };
 
   // Cerrar modal de selección de variantes con tecla Escape
   useEffect(() => {
@@ -247,6 +299,10 @@ export default function VentaPOS({
         return;
       }
 
+      const selectedChannel: VentaMode =
+        data.canal === "FACEBOOK" || data.canal === "TIKTOK" ? data.canal : "TIENDA";
+      const socialOrder = selectedChannel === "FACEBOOK" || selectedChannel === "TIKTOK";
+
       await createVenta({
         items: data.items.map(({ productoId, varianteId, color, colorSecundario, talla, cantidad }) => ({
           productoId,
@@ -257,16 +313,35 @@ export default function VentaPOS({
           cantidad,
         })),
         metodoPago: data.metodoPago,
-        canal: "TIENDA",
+        canal: selectedChannel,
         descuento: montoDescuento,
         sucursalId: sucursalSeleccionadaId,
+        ...(socialOrder
+          ? {
+              clienteNombre: data.clienteNombre?.trim() || undefined,
+              clienteTelefono: data.clienteTelefono?.trim() || undefined,
+              notas: data.notas?.trim() || undefined,
+            }
+          : {}),
       });
 
-      reset({ items: [], metodoPago: "EFECTIVO", canal: "TIENDA", descuento: 0 });
+      reset({
+        items: [],
+        metodoPago: socialOrder ? "QR" : "EFECTIVO",
+        canal: selectedChannel,
+        descuento: 0,
+        clienteNombre: "",
+        clienteTelefono: "",
+        notas: "",
+      });
       setValorDescuento(0);
       setProductoActivo(null);
       setListaCompleta(false);
-      toast.success("Venta registrada correctamente");
+      toast.success(
+        socialOrder
+          ? "Pedido reservado como pendiente de pago"
+          : "Venta registrada correctamente"
+      );
       onSuccess();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error al registrar venta");
@@ -313,7 +388,48 @@ export default function VentaPOS({
               </div>
 
               <div className="min-w-0 flex-1">
-                <CajaPosWidget sucursalId={sucursalSeleccionadaId} />
+                {isSocialMode ? (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/80 dark:bg-indigo-950/30 px-3 py-2 text-xs text-indigo-800 dark:text-indigo-200">
+                    <span className="text-base">{activeModeMeta.icon}</span>
+                    <div className="min-w-0">
+                      <p className="font-bold">
+                        Modo {activeModeMeta.label} · Sin apertura de caja
+                      </p>
+                      <p className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
+                        Se registrará como pendiente de pago y reservará el stock automáticamente.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <CajaPosWidget sucursalId={sucursalSeleccionadaId} />
+                )}
+              </div>
+            </div>
+
+            {/* SELECTOR DE MODO DE VENTA */}
+            <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-900/40 p-2.5">
+              <span className="px-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-gray-400">
+                Modo de venta:
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {POS_MODES.map((mode) => {
+                  const active = canalActivo === mode.value;
+                  return (
+                    <button
+                      key={mode.value}
+                      type="button"
+                      onClick={() => handleModeChange(mode.value)}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+                        active
+                          ? mode.activeClass
+                          : "border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-gray-300 hover:bg-slate-200 dark:hover:bg-white/10"
+                      }`}
+                    >
+                      <span>{mode.icon}</span>
+                      <span>{mode.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -445,10 +561,18 @@ export default function VentaPOS({
           <div className="surface-card-strong absolute inset-x-0 bottom-0 flex h-[92dvh] flex-col rounded-t-3xl p-3.5 shadow-2xl sm:p-5 border-t border-slate-200 dark:border-white/20 animate-in slide-in-from-bottom duration-200">
             <div className="mb-3 flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 dark:border-white/10 pb-3">
               <div>
-                <h3 className="text-base font-bold sm:text-lg flex items-center gap-2 text-slate-900 dark:text-white">
-                  <span>🛒</span> Carrito de Venta POS
+                <h3 className="text-base font-bold sm:text-lg flex flex-wrap items-center gap-2 text-slate-900 dark:text-white">
+                  <span>🛒</span> Carrito de Venta
+                  <span className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-bold ${activeModeMeta.activeClass}`}>
+                    <span>{activeModeMeta.icon}</span>
+                    <span>{activeModeMeta.shortLabel}</span>
+                  </span>
                 </h3>
-                <p className="text-[11px] text-slate-500 dark:text-gray-400 sm:text-xs">Revisa las prendas y confirma la transacción.</p>
+                <p className="text-[11px] text-slate-500 dark:text-gray-400 sm:text-xs">
+                  {isSocialMode
+                    ? "Reserva el stock como pendiente de pago para confirmar cuando el cliente pague."
+                    : "Revisa las prendas y confirma la transacción."}
+                </p>
               </div>
               <button
                 type="button"
@@ -570,6 +694,87 @@ export default function VentaPOS({
               </div>
 
               <div className="space-y-3">
+                <div className="surface-subcard space-y-2.5 rounded-xl p-3 sm:p-4">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-gray-400 sm:text-xs">
+                    Modo y método de pago
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {POS_MODES.map((mode) => {
+                      const active = canalActivo === mode.value;
+                      return (
+                        <button
+                          key={mode.value}
+                          type="button"
+                          onClick={() => handleModeChange(mode.value)}
+                          className={`flex items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-[11px] font-bold transition cursor-pointer ${
+                            active
+                              ? mode.activeClass
+                              : "border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-gray-300"
+                          }`}
+                        >
+                          <span>{mode.icon}</span>
+                          <span className="truncate">{mode.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setValue("metodoPago", "EFECTIVO", { shouldValidate: true })}
+                      className={`flex items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-bold transition cursor-pointer ${
+                        metodoPagoActivo === "EFECTIVO"
+                          ? "border-emerald-500 bg-emerald-600 text-white shadow-sm"
+                          : "border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-gray-300"
+                      }`}
+                    >
+                      <span>💵</span>
+                      <span>Efectivo</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setValue("metodoPago", "QR", { shouldValidate: true })}
+                      className={`flex items-center justify-center gap-1.5 rounded-xl border py-2 text-xs font-bold transition cursor-pointer ${
+                        metodoPagoActivo === "QR"
+                          ? "border-cyan-500 bg-cyan-600 text-white shadow-sm"
+                          : "border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-gray-300"
+                      }`}
+                    >
+                      <span>📱</span>
+                      <span>QR</span>
+                    </button>
+                  </div>
+                </div>
+
+                {isSocialMode && (
+                  <div className="surface-subcard space-y-2.5 rounded-xl p-3 sm:p-4">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-gray-400 sm:text-xs">
+                        Cliente / envío (opcional)
+                      </label>
+                      <span className="text-[10px] text-slate-400">Opcional</span>
+                    </div>
+                    <input
+                      type="text"
+                      {...register("clienteNombre")}
+                      placeholder="Nombre o usuario (ej. @cliente)"
+                      className="input w-full px-3 py-2 text-xs sm:text-sm"
+                    />
+                    <input
+                      type="tel"
+                      {...register("clienteTelefono")}
+                      placeholder="Teléfono / WhatsApp (opcional)"
+                      className="input w-full px-3 py-2 text-xs sm:text-sm"
+                    />
+                    <textarea
+                      rows={2}
+                      {...register("notas")}
+                      placeholder="Nota de envío o entrega (ej. Flota a Cochabamba, recojo 16:00)"
+                      className="input w-full px-3 py-2 text-xs sm:text-sm resize-none"
+                    />
+                  </div>
+                )}
+
                 <div className="surface-subcard space-y-3 rounded-xl p-3 sm:p-4">
                   <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-gray-400 sm:text-xs">Descuento</label>
                   <div className="flex gap-2">
@@ -587,6 +792,22 @@ export default function VentaPOS({
                       placeholder="0.00"
                       className="input min-w-0 flex-1 px-3 py-2 text-sm"
                     />
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(tipoDescuento === "PORCENTAJE" ? [0, 5, 10, 15, 20] : [0, 10, 20, 30, 50]).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => handleDescuentoChange(preset)}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition cursor-pointer ${
+                          valorDescuento === preset
+                            ? "border-amber-500/50 bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                            : "border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-gray-300 hover:bg-slate-200 dark:hover:bg-white/10"
+                        }`}
+                      >
+                        {preset === 0 ? "Sin desc." : tipoDescuento === "PORCENTAJE" ? `${preset}%` : `Bs ${preset}`}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -609,7 +830,11 @@ export default function VentaPOS({
                     onClick={handleSubmit(onSubmit)}
                     disabled={isSubmitting || fields.length === 0}
                   >
-                    {isSubmitting ? "Procesando..." : "Confirmar venta"}
+                    {isSubmitting
+                      ? "Procesando..."
+                      : isSocialMode
+                        ? "Registrar pedido pendiente"
+                        : "Confirmar venta"}
                   </button>
                 </div>
               </div>

@@ -8,6 +8,11 @@ import {
   recordInventoryMovement,
   releaseReservedStockForOrder,
 } from "@/modules/inventory/application/inventory.service";
+import { getWebDispatchBranchId } from "@/modules/inventory/application/branch-stock.service";
+import {
+  registrarMovimientoEnCuenta,
+  resolveDefaultAccountForPayment,
+} from "@/modules/finance/application/cash-account.service";
 import { syncFulfillmentForOrder } from "@/modules/fulfillment/application/fulfillment.service";
 import { paymentsRepository } from "@/modules/payments/infrastructure/payments.repository";
 import { recordAuditEventSafe } from "@/modules/audit/application/audit.service";
@@ -262,6 +267,103 @@ async function consumeStockForPedido(
   pedido.reservaExpiraEn = null;
 }
 
+async function recordOrderPaymentIncome(
+  pedido: InstanceType<typeof Pedido>,
+  actorId: string,
+  session?: mongoose.ClientSession
+) {
+  if (Number(pedido.total || 0) <= 0) {
+    return;
+  }
+
+  const sucursalId =
+    (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId ||
+    (await getWebDispatchBranchId(session));
+
+  const cuentaDestino = await resolveDefaultAccountForPayment(
+    pedido.metodoPago as "EFECTIVO" | "QR" | "TRANSFERENCIA" | "TARJETA",
+    sucursalId,
+    session
+  );
+
+  if (cuentaDestino) {
+    await registrarMovimientoEnCuenta(
+      {
+        cuentaId: cuentaDestino._id,
+        tipo: "INGRESO",
+        monto: pedido.total,
+        concepto: `Cobro Pedido ${pedido.numeroPedido} (${pedido.canal} - ${pedido.metodoPago})`,
+        origenTipo: "VENTA_PEDIDO",
+        origenId: pedido._id.toString(),
+        sucursalId,
+        usuarioId: actorId,
+      },
+      session
+    );
+  }
+}
+
+async function applyPaidOrderConfirmation(
+  params: {
+    pedido: InstanceType<typeof Pedido>;
+    payment: NonNullable<Awaited<ReturnType<typeof paymentsRepository.findById>>>;
+    actor: AuthActor;
+    referenciaExterna?: string;
+    via?: string;
+  },
+  session: mongoose.ClientSession
+) {
+  const { pedido, payment, actor, referenciaExterna, via } = params;
+  const wasPaid = payment.estado === "PAID";
+
+  await consumeStockForPedido(pedido, actor, session);
+
+  if (!wasPaid) {
+    payment.estado = "PAID";
+    payment.confirmadoEn = new Date();
+    payment.falladoEn = null;
+    payment.motivoFallo = null;
+    if (referenciaExterna) {
+      payment.referenciaExterna = referenciaExterna;
+    }
+    await payment.save({ session });
+  }
+
+  pedido.estadoPago = "PAID";
+  if (pedido.estadoPedido !== "DELIVERED") {
+    pedido.estadoPedido = "CONFIRMED";
+  }
+  if (pedido.estadoEntrega === "CANCELLED") {
+    pedido.estadoEntrega = pedido.snapshotEntrega?.metodo
+      ? "PENDING"
+      : "NOT_APPLICABLE";
+  }
+  await pedido.save({ session });
+
+  if (!wasPaid) {
+    await recordOrderPaymentIncome(pedido, actor.id, session);
+  }
+
+  await markPromotionsAppliedForOrder(pedido._id, session);
+  await syncFulfillmentForOrder(pedido, session);
+
+  await recordAuditEventSafe(
+    {
+      accion: "PAYMENT_CONFIRMED",
+      tipoEntidad: "PAYMENT",
+      idEntidad: payment._id.toString(),
+      idActor: actor.id,
+      rolActor: actor.rol,
+      estado: "SUCCESS",
+      metadata: {
+        pedidoId: pedido._id.toString(),
+        ...(via ? { via } : {}),
+      },
+    },
+    session
+  );
+}
+
 export async function createPaymentTransaction(
   actor: AuthActor,
   input: CreatePaymentTransactionInput
@@ -374,41 +476,74 @@ export async function confirmPaymentTransaction(
       throw new AppError("El pago ya fue reembolsado", 400);
     }
 
-    await consumeStockForPedido(pedido, actor, session);
-
-    if (payment.estado !== "PAID") {
-      payment.estado = "PAID";
-      payment.confirmadoEn = new Date();
-      payment.falladoEn = null;
-      payment.motivoFallo = null;
-      if (input.referenciaExterna) {
-        payment.referenciaExterna = input.referenciaExterna;
-      }
-      await payment.save({ session });
-    }
-
-    pedido.estadoPago = "PAID";
-    pedido.estadoPedido = "CONFIRMED";
-    if (pedido.estadoEntrega === "CANCELLED") {
-      pedido.estadoEntrega = pedido.snapshotEntrega?.metodo
-        ? "PENDING"
-        : "NOT_APPLICABLE";
-    }
-    await pedido.save({ session });
-    await markPromotionsAppliedForOrder(pedido._id, session);
-    await syncFulfillmentForOrder(pedido, session);
-
-    await recordAuditEventSafe(
+    await applyPaidOrderConfirmation(
       {
-        accion: "PAYMENT_CONFIRMED",
-        tipoEntidad: "PAYMENT",
-        idEntidad: payment._id.toString(),
-        idActor: actor.id,
-        rolActor: actor.rol,
-        estado: "SUCCESS",
-        metadata: {
-          pedidoId: pedido._id.toString(),
+        pedido,
+        payment,
+        actor,
+        referenciaExterna: input.referenciaExterna,
+      },
+      session
+    );
+
+    return { payment, pedido };
+  });
+}
+
+export async function confirmOrderPaymentByStaff(
+  pedidoId: string,
+  actor: AuthActor,
+  input: ConfirmPaymentInput = {}
+) {
+  assertStaffActor(actor);
+  assertObjectId(pedidoId, "Pedido invalido");
+  await connectDB();
+
+  return runInTransaction(async (session) => {
+    const pedido = await getPedidoForPayment(pedidoId, session);
+
+    if (
+      pedido.estadoPedido === "CANCELLED" &&
+      pedido.estadoReservaStock === "RELEASED"
+    ) {
+      throw new AppError("La reserva de stock de este pedido ya expiró", 409);
+    }
+
+    if (pedido.estadoPedido === "CANCELLED") {
+      throw new AppError("El pedido ya fue cancelado", 409);
+    }
+
+    if (pedido.estadoPago === "PAID") {
+      throw new AppError("El pedido ya está pagado", 400);
+    }
+
+    let payment = await paymentsRepository.findLatestByOrder(pedidoId, session);
+    if (!payment) {
+      payment = await paymentsRepository.create(
+        {
+          numeroPago: createPaymentNumber(),
+          pedidoId: pedido._id,
+          cliente: pedido.cliente || null,
+          metodoPago: pedido.metodoPago,
+          monto: pedido.total,
+          estado: "PENDING",
+          referenciaExterna: input.referenciaExterna || null,
         },
+        session
+      );
+    }
+
+    if (payment.estado === "REFUNDED") {
+      throw new AppError("El pago ya fue reembolsado", 400);
+    }
+
+    await applyPaidOrderConfirmation(
+      {
+        pedido,
+        payment,
+        actor,
+        referenciaExterna: input.referenciaExterna,
+        via: "staff_panel",
       },
       session
     );
@@ -902,23 +1037,16 @@ export async function confirmPaymentByToken(
       throw new AppError("El metodo de pago no coincide con el pedido", 409);
     }
 
-    await consumeStockForPedido(pedido, actor, session);
-
-    payment.estado = "PAID";
-    payment.confirmadoEn = new Date();
-    payment.falladoEn = null;
-    payment.motivoFallo = null;
-    if (input.referenciaExterna) payment.referenciaExterna = input.referenciaExterna;
-    await payment.save({ session });
-    pedido.estadoPago = "PAID"; pedido.estadoPedido = "CONFIRMED";
-    
-    if (pedido.estadoEntrega !== "DELIVERED") {
-      pedido.estadoEntrega = pedido.snapshotEntrega?.metodo ? "PENDING" : "NOT_APPLICABLE";
-    }
-    await pedido.save({ session });
-    await markPromotionsAppliedForOrder(pedido._id, session);
-    await syncFulfillmentForOrder(pedido, session);
-    await recordAuditEventSafe({ accion: "PAYMENT_CONFIRMED", tipoEntidad: "PAYMENT", idEntidad: payment._id.toString(), idActor: actor.id, rolActor: actor.rol, estado: "SUCCESS", metadata: { pedidoId: pedido._id.toString(), via: "token_revision" } }, session);
+    await applyPaidOrderConfirmation(
+      {
+        pedido,
+        payment,
+        actor,
+        referenciaExterna: input.referenciaExterna,
+        via: "token_revision",
+      },
+      session
+    );
     return { payment, pedido };
   });
 }
@@ -1008,7 +1136,9 @@ export async function confirmCashOrder(pedidoId: string, actor: AuthActor) {
     pedido.estadoPedido = "DELIVERED";
     pedido.estadoEntrega = "DELIVERED";
     await pedido.save({ session });
+    await recordOrderPaymentIncome(pedido, actor.id, session);
     await markPromotionsAppliedForOrder(pedido._id, session);
+    await syncFulfillmentForOrder(pedido, session);
 
     await recordAuditEventSafe(
       {

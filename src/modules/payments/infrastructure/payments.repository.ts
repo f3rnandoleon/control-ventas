@@ -16,6 +16,12 @@ export const paymentsRepository = {
     return TransaccionPago.findOne({ idempotencyKey }).session(session ?? null);
   },
 
+  findLatestByOrder(pedidoId: string, session?: ClientSession) {
+    return TransaccionPago.findOne({ pedidoId })
+      .session(session ?? null)
+      .sort({ createdAt: -1 });
+  },
+
   findLatestPaidByOrder(pedidoId: string, session?: ClientSession) {
     return TransaccionPago.findOne({
       pedidoId,

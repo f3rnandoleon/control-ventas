@@ -27,7 +27,7 @@ const entregaSchema = new Schema(
     },
     canal: {
       type: String,
-      enum: ["WEB", "APP_QR", "TIENDA"],
+      enum: ["WEB", "APP_QR", "TIENDA", "WHATSAPP", "FACEBOOK", "TIKTOK"],
       required: true,
       index: true,
     },
