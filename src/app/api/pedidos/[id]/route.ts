@@ -55,7 +55,10 @@ export async function PATCH(request: Request, context: Context) {
       if (!validation.success) {
         return validationErrorResponse(validation.errors);
       }
-      pedido = await updateEstadoPedidoForStaff(id, validation.data);
+      pedido = await updateEstadoPedidoForStaff(id, validation.data, {
+        id: userAuth.id,
+        rol: userAuth.rol as "ADMIN" | "VENDEDOR",
+      });
     } else {
       const body = await request.json();
 

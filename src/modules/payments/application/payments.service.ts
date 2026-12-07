@@ -5,13 +5,14 @@ import Pedido from "@/models/pedido";
 import Producto from "@/models/producto";
 import {
   consumeReservedStockForOrder,
-  recordInventoryMovement,
   releaseReservedStockForOrder,
+  restoreConsumedStockForOrder,
 } from "@/modules/inventory/application/inventory.service";
 import { getWebDispatchBranchId } from "@/modules/inventory/application/branch-stock.service";
 import {
   registrarMovimientoEnCuenta,
   resolveDefaultAccountForPayment,
+  revertirIngresoDePedidoEnCuenta,
 } from "@/modules/finance/application/cash-account.service";
 import { syncFulfillmentForOrder } from "@/modules/fulfillment/application/fulfillment.service";
 import { paymentsRepository } from "@/modules/payments/infrastructure/payments.repository";
@@ -667,39 +668,70 @@ export async function refundPaymentTransaction(
     const pedido = await getPedidoForPayment(payment.pedidoId.toString(), session);
     assertPedidoAccess(actor, pedido);
 
-    // 1. Restaurar stock
-    for (const item of pedido.items) {
-      const producto = await Producto.findById(item.productoId).session(session);
-      if (!producto) continue;
+    // 1. Restaurar stock (si estaba consumido, reingresar stock físico + NivelStock + Kárdex; si seguía reservado, liberar reserva)
+    if (pedido.estadoReservaStock === "CONSUMED") {
+      for (const item of pedido.items) {
+        const producto = await Producto.findById(item.productoId).session(session);
+        if (!producto) continue;
 
-      const variante = findVariantByIdentity(producto.variantes as Variante[], {
-        varianteId: item.variante.varianteId,
-        color: item.variante.color,
-        colorSecundario: item.variante.colorSecundario,
-        talla: item.variante.talla,
-      });
+        const variante = findVariantByIdentity(producto.variantes as Variante[], {
+          varianteId: item.variante.varianteId,
+          color: item.variante.color,
+          colorSecundario: item.variante.colorSecundario,
+          talla: item.variante.talla,
+        });
 
-      if (variante) {
-        const stockAnterior = variante.stock;
-        variante.stock += item.cantidad;
-        await producto.save({ session });
+        if (variante) {
+          await restoreConsumedStockForOrder(
+            {
+              producto,
+              variante,
+              cantidad: item.cantidad,
+              userId: actor.id,
+              motivo: input.motivo || "Reembolso de pedido",
+              referencia: "ORDER_PAYMENT_REFUND",
+              sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+            },
+            session
+          );
+        }
+      }
+    } else if (pedido.estadoReservaStock === "RESERVED") {
+      for (const item of pedido.items) {
+        const producto = await Producto.findById(item.productoId).session(session);
+        if (!producto) continue;
 
-        await recordInventoryMovement(
-          {
-            producto,
-            variante,
-            tipo: "DEVOLUCION",
-            cantidad: item.cantidad,
-            stockAnterior,
-            stockActual: variante.stock,
-            motivo: input.motivo || "Reembolso de pedido",
-            referencia: "ORDER_PAYMENT_REFUND",
-            userId: actor.id,
-          },
-          session
-        );
+        const variante = findVariantByIdentity(producto.variantes as Variante[], {
+          varianteId: item.variante.varianteId,
+          color: item.variante.color,
+          colorSecundario: item.variante.colorSecundario,
+          talla: item.variante.talla,
+        });
+
+        if (variante) {
+          await releaseReservedStockForOrder(
+            {
+              producto,
+              variante,
+              cantidad: item.cantidad,
+              sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+            },
+            session
+          );
+        }
       }
     }
+
+    // 2. Revertir ingreso en la cuenta de dinero si existía
+    await revertirIngresoDePedidoEnCuenta(
+      {
+        pedidoId: pedido._id,
+        numeroPedido: pedido.numeroPedido,
+        actorId: actor.id,
+        motivo: input.motivo || "Reembolso de pedido",
+      },
+      session
+    );
 
     payment.estado = "REFUNDED";
     payment.reembolsadoEn = new Date();

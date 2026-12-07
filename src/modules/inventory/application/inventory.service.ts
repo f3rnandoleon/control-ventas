@@ -325,6 +325,68 @@ export async function consumeReservedStockForOrder({
   };
 }
 
+export async function restoreConsumedStockForOrder({
+  producto,
+  variante,
+  cantidad,
+  userId,
+  referencia = "ORDER_CANCEL_REFUND",
+  motivo = "Cancelacion de pedido pagado",
+  sucursalId,
+}: ConsumeStockForSaleInput, session?: ClientSession) {
+  const stockAnterior = variante.stock;
+  const stockActual = stockAnterior + cantidad;
+
+  variante.stock = stockActual;
+  producto.totalVendidos = Math.max(0, Number(producto.totalVendidos || 0) - cantidad);
+  await producto.save(session ? { session } : undefined);
+
+  const targetSucursalId =
+    sucursalId || (await getDefaultWarehouseId(session));
+
+  await NivelStock.findOneAndUpdate(
+    { sucursalId: targetSucursalId, varianteId: variante.varianteId },
+    {
+      $inc: { stockFisico: cantidad },
+      $setOnInsert: { productoId: producto._id, stockReservado: 0, stockMinimo: 2 },
+    },
+    { upsert: true, session: session ?? undefined }
+  );
+
+  const costoUnitario = Number(
+    variante.precioCosto !== undefined && variante.precioCosto !== null && Number(variante.precioCosto) > 0
+      ? variante.precioCosto
+      : (producto as unknown as { precioCosto?: number }).precioCosto || 0
+  );
+  const valorTotalOperacion = Number((cantidad * costoUnitario).toFixed(2));
+  const saldoValorado = Number((stockActual * costoUnitario).toFixed(2));
+
+  const movimiento = await recordInventoryMovement({
+    producto,
+    variante,
+    sucursalId: targetSucursalId,
+    tipo: "DEVOLUCION",
+    cantidad,
+    stockAnterior,
+    stockActual,
+    motivo,
+    referencia,
+    userId,
+    costoUnitario,
+    valorTotalOperacion,
+    costoPromedioResultante: costoUnitario,
+    saldoValorado,
+  }, session);
+
+  return {
+    stockAnterior,
+    stockActual,
+    stockReservado: getVariantReservedStock(variante),
+    availableStock: getAvailableStockForVariant(variante),
+    movimiento,
+  };
+}
+
 export async function adjustInventoryStock({
   productoId,
   varianteId,

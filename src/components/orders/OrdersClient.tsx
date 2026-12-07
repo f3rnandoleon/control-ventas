@@ -152,19 +152,28 @@ export default function OrdersClient() {
     }
   };
 
-  const handleCancelOrder = async (pedidoId: string) => {
-    if (!confirm("¿Seguro que deseas cancelar este pedido? Se liberará el stock inmediatamente.")) {
+  const handleCancelOrder = async (order: Pedido) => {
+    const isPaid = order.estadoPago === "PAID";
+    const confirmMessage = isPaid
+      ? "¿Seguro que deseas cancelar este pedido ya pagado? Se devolverá el stock al inventario y se revertirá el ingreso en la cuenta de dinero."
+      : "¿Seguro que deseas cancelar este pedido? Se liberará el stock inmediatamente.";
+
+    if (!confirm(confirmMessage)) {
       return;
     }
 
     try {
-      const res = await fetch(`/api/pedidos/${pedidoId}`, {
+      const res = await fetch(`/api/pedidos/${order._id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ estadoPedido: "CANCELLED" }),
       });
       if (!res.ok) throw new Error("Falló cancelación");
-      toast.success("Pedido cancelado y stock liberado");
+      toast.success(
+        isPaid
+          ? "Pedido cancelado: stock devuelto e ingreso revertido"
+          : "Pedido cancelado y stock liberado"
+      );
       fetchPedidos();
     } catch {
       toast.error("Error al cancelar el pedido");
@@ -352,9 +361,11 @@ export default function OrdersClient() {
                         className={`inline-flex items-center rounded px-2 py-0.5 text-xs font-medium ${
                           order.estadoPago === "PAID"
                             ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-400"
-                            : order.estadoPago === "FAILED"
-                              ? "bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-400"
-                              : "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-400"
+                            : order.estadoPago === "REFUNDED"
+                              ? "bg-purple-100 text-purple-800 dark:bg-purple-500/20 dark:text-purple-300"
+                              : order.estadoPago === "FAILED"
+                                ? "bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-400"
+                                : "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-400"
                         }`}
                       >
                         {order.metodoPago} • {PAYMENT_STATUS_LABELS[order.estadoPago] || order.estadoPago}
@@ -432,7 +443,7 @@ export default function OrdersClient() {
 
                         {order.estadoPedido !== "CANCELLED" && order.estadoPedido !== "DELIVERED" && (
                           <button
-                            onClick={() => handleCancelOrder(order._id)}
+                            onClick={() => handleCancelOrder(order)}
                             className="inline-flex items-center justify-center rounded bg-red-100 px-3 py-1.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-200 dark:bg-red-500/20 dark:text-red-400 dark:hover:bg-red-500/30"
                           >
                             Cancelar

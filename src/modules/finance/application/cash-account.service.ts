@@ -186,6 +186,76 @@ export async function registrarMovimientoEnCuenta(
   };
 }
 
+export async function revertirIngresoDePedidoEnCuenta(
+  input: {
+    pedidoId: string | mongoose.Types.ObjectId;
+    numeroPedido?: string;
+    actorId?: string | mongoose.Types.ObjectId | null;
+    motivo?: string | null;
+  },
+  session?: ClientSession
+) {
+  await connectDB();
+  const pedidoIdStr = input.pedidoId.toString();
+  const origenCandidates: Array<string | mongoose.Types.ObjectId> = [pedidoIdStr];
+  if (mongoose.Types.ObjectId.isValid(pedidoIdStr)) {
+    origenCandidates.push(new mongoose.Types.ObjectId(pedidoIdStr));
+  }
+
+  const ingresoOriginal = await MovimientoCuenta.findOne({
+    tipo: "INGRESO",
+    origenTipo: "VENTA_PEDIDO",
+    origenId: { $in: origenCandidates },
+  })
+    .sort({ createdAt: -1 })
+    .session(session || null);
+
+  if (!ingresoOriginal) {
+    return null;
+  }
+
+  const reversaExistente = await MovimientoCuenta.findOne({
+    tipo: "EGRESO",
+    origenTipo: "REEMBOLSO_DEVOLUCION",
+    origenId: { $in: origenCandidates },
+  }).session(session || null);
+
+  if (reversaExistente) {
+    return null;
+  }
+
+  const cuenta = await CuentaDinero.findById(ingresoOriginal.cuentaId).session(
+    session || null
+  );
+  if (!cuenta || !cuenta.activa) {
+    return null;
+  }
+
+  const actorIdFinal =
+    input.actorId && mongoose.Types.ObjectId.isValid(input.actorId.toString())
+      ? input.actorId
+      : ingresoOriginal.usuarioId;
+
+  const conceptoBase = `Reversa cobro por cancelación Pedido ${input.numeroPedido || pedidoIdStr}`;
+  const concepto = input.motivo
+    ? `${conceptoBase} (${input.motivo})`.slice(0, 250)
+    : conceptoBase.slice(0, 250);
+
+  return registrarMovimientoEnCuenta(
+    {
+      cuentaId: ingresoOriginal.cuentaId,
+      tipo: "EGRESO",
+      monto: Number(ingresoOriginal.monto),
+      concepto,
+      origenTipo: "REEMBOLSO_DEVOLUCION",
+      origenId: pedidoIdStr,
+      sucursalId: ingresoOriginal.sucursalId || null,
+      usuarioId: actorIdFinal,
+    },
+    session
+  );
+}
+
 export async function transferirEntreCuentas(input: {
   cuentaOrigenId: string;
   cuentaDestinoId: string;

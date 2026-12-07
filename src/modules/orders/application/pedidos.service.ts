@@ -18,6 +18,7 @@ import {
 import {
     resolveDefaultAccountForPayment,
     registrarMovimientoEnCuenta,
+    revertirIngresoDePedidoEnCuenta,
 } from "@/modules/finance/application/cash-account.service";
 import {
     obtenerSesionCajaActiva,
@@ -33,7 +34,8 @@ import {
     getAvailableStockForVariant,
     releaseReservedStockForOrder,
     reserveStockForOrder,
-    consumeStockForSale
+    consumeStockForSale,
+    restoreConsumedStockForOrder,
 } from "@/modules/inventory/application/inventory.service";
 import { pedidosRepository } from "@/modules/orders/infrastructure/pedidos.repository";
 import { syncFulfillmentForOrder } from "@/modules/fulfillment/application/fulfillment.service";
@@ -129,6 +131,56 @@ async function releasePedidoReservation(pedido: {
             cantidad: item.cantidad,
             sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
         }, session);
+    }
+}
+
+async function restoreConsumedPedidoStock(
+    pedido: {
+        _id?: string | mongoose.Types.ObjectId;
+        numeroPedido?: string;
+        sucursalId?: mongoose.Types.ObjectId | string | null;
+        items: Array<{
+            productoId: string | mongoose.Types.ObjectId;
+            variante: {
+                varianteId?: string;
+                color: string;
+                colorSecundario?: string;
+                talla: string;
+            };
+            cantidad: number;
+        }>;
+    },
+    actorId: string,
+    options: { motivo?: string; referencia?: string } = {},
+    session?: mongoose.ClientSession
+) {
+    for (const item of pedido.items) {
+        const producto = await Producto.findById(item.productoId).session(session ?? null);
+        if (!producto) continue;
+
+        const variante = findVariantByIdentity(producto.variantes as Variante[], {
+            varianteId: item.variante.varianteId,
+            color: item.variante.color,
+            colorSecundario: item.variante.colorSecundario,
+            talla: item.variante.talla,
+        });
+
+        if (!variante) continue;
+
+        await restoreConsumedStockForOrder(
+            {
+                producto,
+                variante,
+                cantidad: item.cantidad,
+                userId: actorId,
+                motivo:
+                    options.motivo ||
+                    `Cancelación de pedido pagado ${pedido.numeroPedido || ""}`.trim(),
+                referencia: options.referencia || "ORDER_CANCEL_REFUND",
+                sucursalId: pedido.sucursalId || undefined,
+            },
+            session
+        );
     }
 }
 
@@ -1668,7 +1720,8 @@ export async function getPedidoForActor(role: string, userId: string, id: string
 
 export async function updateEstadoPedidoForStaff(
     id: string,
-    payload: UpdateEstadoPedidoInput
+    payload: UpdateEstadoPedidoInput,
+    actor?: { id: string; rol: AuditActorRole }
 ) {
     assertObjectId(id, "ID de pedido invalido");
     await connectDB();
@@ -1681,21 +1734,76 @@ export async function updateEstadoPedidoForStaff(
         }
 
         const nextPayload: Record<string, unknown> = { ...payload };
+        const wasAlreadyCancelled = currentPedido.estadoPedido === "CANCELLED";
+        let stockRestored = false;
+        let paymentIncomeReversed = false;
 
-        if (payload.estadoPedido === "CANCELLED") {
+        if (payload.estadoPedido === "CANCELLED" && !wasAlreadyCancelled) {
             if (!payload.estadoEntrega) {
                 nextPayload.estadoEntrega = "CANCELLED";
             }
 
-            if (
-                currentPedido.estadoReservaStock === "RESERVED" &&
-                currentPedido.estadoPago !== "PAID"
-            ) {
-                await releasePedidoReservation(currentPedido, session);
+            if (currentPedido.estadoReservaStock === "CONSUMED") {
+                await restoreConsumedPedidoStock(
+                    currentPedido,
+                    actor?.id || "",
+                    {
+                        motivo: `Cancelación de pedido pagado ${currentPedido.numeroPedido}`,
+                        referencia: "ORDER_CANCEL_REFUND",
+                    },
+                    session
+                );
                 nextPayload.estadoReservaStock = "RELEASED";
-                nextPayload.estadoPago = payload.estadoPago || "FAILED";
                 nextPayload.reservadoEn = null;
                 nextPayload.reservaExpiraEn = null;
+                stockRestored = true;
+            } else if (currentPedido.estadoReservaStock === "RESERVED") {
+                await releasePedidoReservation(currentPedido, session);
+                nextPayload.estadoReservaStock = "RELEASED";
+                nextPayload.reservadoEn = null;
+                nextPayload.reservaExpiraEn = null;
+                stockRestored = true;
+            }
+
+            if (currentPedido.estadoPago === "PAID") {
+                nextPayload.estadoPago = payload.estadoPago || "REFUNDED";
+
+                await TransaccionPago.updateMany(
+                    { pedidoId: currentPedido._id, estado: "PAID" },
+                    {
+                        $set: {
+                            estado: "REFUNDED",
+                            reembolsadoEn: new Date(),
+                            motivoFallo: "Reembolso: Pedido cancelado por staff",
+                        },
+                    },
+                    { session }
+                );
+
+                const reversal = await revertirIngresoDePedidoEnCuenta(
+                    {
+                        pedidoId: currentPedido._id,
+                        numeroPedido: currentPedido.numeroPedido,
+                        actorId: actor?.id,
+                        motivo: "Cancelado antes de entrega",
+                    },
+                    session
+                );
+                paymentIncomeReversed = Boolean(reversal);
+            } else {
+                nextPayload.estadoPago = payload.estadoPago || "FAILED";
+
+                await TransaccionPago.updateMany(
+                    { pedidoId: currentPedido._id, estado: "PENDING" },
+                    {
+                        $set: {
+                            estado: "FAILED",
+                            falladoEn: new Date(),
+                            motivoFallo: "Pedido cancelado por staff",
+                        },
+                    },
+                    { session }
+                );
             }
 
             await revertPromotionsForOrder(currentPedido._id, session);
@@ -1710,11 +1818,15 @@ export async function updateEstadoPedidoForStaff(
                 accion: "PEDIDO_STATUS_UPDATED",
                 tipoEntidad: "PEDIDO",
                 idEntidad: currentPedido._id.toString(),
+                ...(actor ? { idActor: actor.id, rolActor: actor.rol } : {}),
                 estado: "SUCCESS",
                 metadata: {
                     estadoPedido: currentPedido.estadoPedido,
                     estadoPago: currentPedido.estadoPago,
                     estadoEntrega: currentPedido.estadoEntrega,
+                    estadoReservaStock: currentPedido.estadoReservaStock,
+                    stockRestored,
+                    paymentIncomeReversed,
                 },
             },
             session
