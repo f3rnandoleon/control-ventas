@@ -55,6 +55,10 @@ export interface PedidoItem {
   totalLineaNeto?: number;
   precioCosto: number;
   ganancia: number;
+  asignacionesStock?: Array<{
+    sucursalId: string;
+    cantidad: number;
+  }>;
 }
 
 export interface Pedido {

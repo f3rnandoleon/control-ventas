@@ -3,7 +3,11 @@ import { connectDB } from "@/libs/mongodb";
 import Producto from "@/models/producto";
 import NivelStock from "@/models/nivelStock";
 import Sucursal from "@/models/sucursal";
-import { getDefaultWarehouseId } from "@/modules/inventory/application/branch-stock.service";
+import {
+  getDefaultWarehouseId,
+  getWebEligibleBranchIds,
+  type BranchStockAllocation,
+} from "@/modules/inventory/application/branch-stock.service";
 import type { Variante } from "@/types/producto";
 import { createVariantId, findVariantByIdentity } from "@/utils/varianteIdentity";
 import { generarCodigoVariante } from "@/utils/generarCodigoVariante";
@@ -72,6 +76,11 @@ type AdjustInventoryInput = VariantLookup & {
   sucursalId?: string;
 };
 
+type OrderAllocationInput = {
+  sucursalId: mongoose.Types.ObjectId | string;
+  cantidad: number;
+};
+
 type ConsumeStockForSaleInput = {
   producto: ProductoWithVariants & { totalVendidos: number };
   variante: VariantWithStock;
@@ -80,7 +89,32 @@ type ConsumeStockForSaleInput = {
   referencia?: string;
   motivo?: string;
   sucursalId?: mongoose.Types.ObjectId | string;
+  allocations?: OrderAllocationInput[];
 };
+
+async function normalizeOrderAllocations(
+  cantidad: number,
+  sucursalId?: mongoose.Types.ObjectId | string,
+  allocations?: OrderAllocationInput[],
+  session?: ClientSession
+): Promise<BranchStockAllocation[]> {
+  if (Array.isArray(allocations) && allocations.length > 0) {
+    const valid = allocations
+      .filter((a) => a && a.sucursalId && Number(a.cantidad) > 0)
+      .map((a) => ({
+        sucursalId: new mongoose.Types.ObjectId(a.sucursalId.toString()),
+        cantidad: Number(a.cantidad),
+      }));
+    if (valid.length > 0) {
+      return valid;
+    }
+  }
+
+  const fallbackBranchId = sucursalId
+    ? new mongoose.Types.ObjectId(sucursalId.toString())
+    : await getDefaultWarehouseId(session);
+  return [{ sucursalId: fallbackBranchId, cantidad }];
+}
 
 type InventoryMovementRecord = Awaited<
   ReturnType<typeof inventoryRepository.create>
@@ -182,28 +216,74 @@ export async function reserveStockForOrder({
   variante,
   cantidad,
   sucursalId,
+  allocations,
 }: {
   producto: ProductoWithVariants;
   variante: VariantWithStock;
   cantidad: number;
   sucursalId?: mongoose.Types.ObjectId | string;
+  allocations?: OrderAllocationInput[];
 }, session?: ClientSession) {
   if (getAvailableStockForVariant(variante) < cantidad) {
     throw new AppError(`Stock insuficiente (${producto.nombre})`, 400);
   }
 
-  const targetSucursalId =
-    sucursalId || (await getDefaultWarehouseId(session));
-
-  // Verificar y reservar en NivelStock de la sucursal de despacho
-  await NivelStock.findOneAndUpdate(
-    {
-      sucursalId: targetSucursalId,
-      varianteId: variante.varianteId,
-    },
-    { $inc: { stockReservado: cantidad } },
-    { session: session ?? undefined }
+  const targetAllocations = await normalizeOrderAllocations(
+    cantidad,
+    sucursalId,
+    allocations,
+    session
   );
+
+  const totalNivelesVariante = variante.varianteId
+    ? await NivelStock.countDocuments(
+      { varianteId: variante.varianteId },
+      session ? { session } : undefined
+    )
+    : 0;
+
+  if (totalNivelesVariante > 0) {
+    // Verificar y reservar de forma atómica en cada sucursal asignada sin permitir sobre-reservas ni stock negativo
+    for (const alloc of targetAllocations) {
+      const updated = await NivelStock.findOneAndUpdate(
+        {
+          sucursalId: alloc.sucursalId,
+          varianteId: variante.varianteId,
+          $expr: {
+            $gte: [{ $subtract: ["$stockFisico", "$stockReservado"] }, alloc.cantidad],
+          },
+        },
+        { $inc: { stockReservado: alloc.cantidad } },
+        { new: true, session: session ?? undefined }
+      );
+
+      if (!updated) {
+        const sucursalDoc = await Sucursal.findById(alloc.sucursalId)
+          .select("nombre")
+          .session(session ?? null);
+        const nombreSucursal = sucursalDoc?.nombre || "la sucursal asignada";
+        throw new AppError(
+          `Stock insuficiente en ${nombreSucursal} para ${producto.nombre} (${variante.color}/${variante.talla})`,
+          400
+        );
+      }
+    }
+  } else if (variante.varianteId && targetAllocations.length > 0) {
+    // Salvaguarda Legacy: si no existe ningún NivelStock para esta variante, inicializarlo en la primera sucursal
+    const primaryBranch = targetAllocations[0].sucursalId;
+    await NivelStock.findOneAndUpdate(
+      { sucursalId: primaryBranch, varianteId: variante.varianteId },
+      {
+        $setOnInsert: {
+          productoId: producto._id,
+          stockFisico: Math.max(0, Number(variante.stock || 0)),
+          stockMinimo: 2,
+        },
+        $inc: { stockReservado: cantidad },
+      },
+      { upsert: true, session: session ?? undefined }
+    );
+  }
 
   variante.stockReservado = getVariantReservedStock(variante) + cantidad;
   await producto.save(session ? { session } : undefined);
@@ -211,6 +291,7 @@ export async function reserveStockForOrder({
   return {
     stockReservado: variante.stockReservado,
     availableStock: getAvailableStockForVariant(variante),
+    allocations: targetAllocations,
   };
 }
 
@@ -219,11 +300,13 @@ export async function releaseReservedStockForOrder({
   variante,
   cantidad,
   sucursalId,
+  allocations,
 }: {
   producto: ProductoWithVariants;
   variante: VariantWithStock;
   cantidad: number;
   sucursalId?: mongoose.Types.ObjectId | string;
+  allocations?: OrderAllocationInput[];
 }, session?: ClientSession) {
   variante.stockReservado = Math.max(
     0,
@@ -231,18 +314,24 @@ export async function releaseReservedStockForOrder({
   );
   await producto.save(session ? { session } : undefined);
 
-  const targetSucursalId =
-    sucursalId || (await getDefaultWarehouseId(session));
-
-  const updatedNivel = await NivelStock.findOneAndUpdate(
-    { sucursalId: targetSucursalId, varianteId: variante.varianteId },
-    { $inc: { stockReservado: -cantidad } },
-    { new: true, session: session ?? undefined }
+  const targetAllocations = await normalizeOrderAllocations(
+    cantidad,
+    sucursalId,
+    allocations,
+    session
   );
 
-  if (updatedNivel && updatedNivel.stockReservado < 0) {
-    updatedNivel.stockReservado = 0;
-    await updatedNivel.save(session ? { session } : undefined);
+  for (const alloc of targetAllocations) {
+    const updatedNivel = await NivelStock.findOneAndUpdate(
+      { sucursalId: alloc.sucursalId, varianteId: variante.varianteId },
+      { $inc: { stockReservado: -alloc.cantidad } },
+      { new: true, session: session ?? undefined }
+    );
+
+    if (updatedNivel && updatedNivel.stockReservado < 0) {
+      updatedNivel.stockReservado = 0;
+      await updatedNivel.save(session ? { session } : undefined);
+    }
   }
 
   return {
@@ -259,6 +348,7 @@ export async function consumeReservedStockForOrder({
   referencia = "ORDER_CONFIRM",
   motivo = "Confirmacion de pedido",
   sucursalId,
+  allocations,
 }: ConsumeStockForSaleInput, session?: ClientSession) {
   const stockReservado = getVariantReservedStock(variante);
 
@@ -273,55 +363,171 @@ export async function consumeReservedStockForOrder({
     throw new AppError(`Stock insuficiente (${producto.nombre})`, 400);
   }
 
+  const hasExplicitAllocations = Array.isArray(allocations) && allocations.length > 0;
+  const targetAllocations = await normalizeOrderAllocations(
+    cantidad,
+    sucursalId,
+    allocations,
+    session
+  );
+
+  const consumedPerBranch: BranchStockAllocation[] = [];
+  const totalNivelesVariante = variante.varianteId
+    ? await NivelStock.countDocuments(
+      { varianteId: variante.varianteId },
+      session ? { session } : undefined
+    )
+    : 0;
+
+  if (totalNivelesVariante > 0) {
+    for (const alloc of targetAllocations) {
+      const updated = await NivelStock.findOneAndUpdate(
+        {
+          sucursalId: alloc.sucursalId,
+          varianteId: variante.varianteId,
+          stockFisico: { $gte: alloc.cantidad },
+        },
+        { $inc: { stockFisico: -alloc.cantidad, stockReservado: -alloc.cantidad } },
+        { new: true, session: session ?? undefined }
+      );
+
+      if (updated) {
+        if (updated.stockReservado < 0) {
+          updated.stockReservado = 0;
+          await updated.save(session ? { session } : undefined);
+        }
+        consumedPerBranch.push({
+          sucursalId: alloc.sucursalId,
+          cantidad: alloc.cantidad,
+        });
+        continue;
+      }
+
+      // Compatibilidad con pedidos antiguos previos a asignacionesStock:
+      // si la reserva se registró en una sucursal sin stock físico, liberar esa reserva
+      // y consumir desde una sucursal elegible (o cualquiera) que sí tenga stock físico, sin generar negativos.
+      if (!hasExplicitAllocations) {
+        const releasedStray = await NivelStock.findOneAndUpdate(
+          { sucursalId: alloc.sucursalId, varianteId: variante.varianteId },
+          { $inc: { stockReservado: -alloc.cantidad } },
+          { new: true, session: session ?? undefined }
+        );
+        if (releasedStray && releasedStray.stockReservado < 0) {
+          releasedStray.stockReservado = 0;
+          await releasedStray.save(session ? { session } : undefined);
+        }
+
+        const eligibleIds = await getWebEligibleBranchIds(session);
+        const candidateLevels = await NivelStock.find(
+          {
+            varianteId: variante.varianteId,
+            stockFisico: { $gt: 0 },
+          },
+          null,
+          session ? { session } : undefined
+        ).lean();
+
+        const eligibleSet = new Set(eligibleIds.map((id) => id.toString()));
+        const orderedCandidates = [...candidateLevels].sort((a, b) => {
+          const aElig = eligibleSet.has(a.sucursalId.toString()) ? 1 : 0;
+          const bElig = eligibleSet.has(b.sucursalId.toString()) ? 1 : 0;
+          if (aElig !== bElig) return bElig - aElig;
+          return Number(b.stockFisico || 0) - Number(a.stockFisico || 0);
+        });
+
+        let remaining = alloc.cantidad;
+        for (const cand of orderedCandidates) {
+          if (remaining <= 0) break;
+          const take = Math.min(remaining, Math.max(0, Number(cand.stockFisico || 0)));
+          if (take <= 0) continue;
+
+          const fallbackUpdated = await NivelStock.findOneAndUpdate(
+            {
+              sucursalId: cand.sucursalId,
+              varianteId: variante.varianteId,
+              stockFisico: { $gte: take },
+            },
+            { $inc: { stockFisico: -take } },
+            { new: true, session: session ?? undefined }
+          );
+
+          if (fallbackUpdated) {
+            consumedPerBranch.push({
+              sucursalId: new mongoose.Types.ObjectId(cand.sucursalId.toString()),
+              cantidad: take,
+            });
+            remaining -= take;
+          }
+        }
+
+        if (remaining > 0) {
+          throw new AppError(
+            `Stock físico insuficiente en sucursales para confirmar ${producto.nombre} (${variante.color}/${variante.talla})`,
+            409
+          );
+        }
+      } else {
+        const sucursalDoc = await Sucursal.findById(alloc.sucursalId)
+          .select("nombre")
+          .session(session ?? null);
+        const nombreSucursal = sucursalDoc?.nombre || "la sucursal asignada";
+        throw new AppError(
+          `Stock físico insuficiente en ${nombreSucursal} para confirmar ${producto.nombre} (${variante.color}/${variante.talla})`,
+          409
+        );
+      }
+    }
+  } else {
+    consumedPerBranch.push(...targetAllocations);
+  }
+
   const stockAnterior = variante.stock;
   const stockActual = stockAnterior - cantidad;
 
   variante.stock = stockActual;
-  variante.stockReservado = stockReservado - cantidad;
+  variante.stockReservado = Math.max(0, stockReservado - cantidad);
   producto.totalVendidos += cantidad;
   await producto.save(session ? { session } : undefined);
-
-  const targetSucursalId =
-    sucursalId || (await getDefaultWarehouseId(session));
-
-  // Actualizar NivelStock por sucursal
-  await NivelStock.findOneAndUpdate(
-    { sucursalId: targetSucursalId, varianteId: variante.varianteId },
-    { $inc: { stockFisico: -cantidad, stockReservado: -cantidad } },
-    { session }
-  );
 
   const costoUnitario = Number(
     variante.precioCosto !== undefined && variante.precioCosto !== null && Number(variante.precioCosto) > 0
       ? variante.precioCosto
       : (producto as unknown as { precioCosto?: number }).precioCosto || 0
   );
-  const valorTotalOperacion = Number((cantidad * costoUnitario).toFixed(2));
-  const saldoValorado = Number((stockActual * costoUnitario).toFixed(2));
 
-  const movimiento = await recordInventoryMovement({
-    producto,
-    variante,
-    sucursalId: targetSucursalId,
-    tipo: "SALIDA",
-    cantidad,
-    stockAnterior,
-    stockActual,
-    motivo,
-    referencia,
-    userId,
-    costoUnitario,
-    valorTotalOperacion,
-    costoPromedioResultante: costoUnitario,
-    saldoValorado,
-  }, session);
+  let runningStock = stockAnterior;
+  let lastMovimiento: InventoryMovementRecord | null = null;
+  for (const consumed of consumedPerBranch) {
+    const nextStock = runningStock - consumed.cantidad;
+    const valorTotalOperacion = Number((consumed.cantidad * costoUnitario).toFixed(2));
+    const saldoValorado = Number((nextStock * costoUnitario).toFixed(2));
+
+    lastMovimiento = await recordInventoryMovement({
+      producto,
+      variante,
+      sucursalId: consumed.sucursalId,
+      tipo: "SALIDA",
+      cantidad: consumed.cantidad,
+      stockAnterior: runningStock,
+      stockActual: nextStock,
+      motivo,
+      referencia,
+      userId,
+      costoUnitario,
+      valorTotalOperacion,
+      costoPromedioResultante: costoUnitario,
+      saldoValorado,
+    }, session);
+
+    runningStock = nextStock;
+  }
 
   return {
     stockAnterior,
     stockActual,
     stockReservado: variante.stockReservado,
     availableStock: getAvailableStockForVariant(variante),
-    movimiento,
+    movimiento: lastMovimiento!,
   };
 }
 
@@ -333,6 +539,7 @@ export async function restoreConsumedStockForOrder({
   referencia = "ORDER_CANCEL_REFUND",
   motivo = "Cancelacion de pedido pagado",
   sucursalId,
+  allocations,
 }: ConsumeStockForSaleInput, session?: ClientSession) {
   const stockAnterior = variante.stock;
   const stockActual = stockAnterior + cantidad;
@@ -341,16 +548,11 @@ export async function restoreConsumedStockForOrder({
   producto.totalVendidos = Math.max(0, Number(producto.totalVendidos || 0) - cantidad);
   await producto.save(session ? { session } : undefined);
 
-  const targetSucursalId =
-    sucursalId || (await getDefaultWarehouseId(session));
-
-  await NivelStock.findOneAndUpdate(
-    { sucursalId: targetSucursalId, varianteId: variante.varianteId },
-    {
-      $inc: { stockFisico: cantidad },
-      $setOnInsert: { productoId: producto._id, stockReservado: 0, stockMinimo: 2 },
-    },
-    { upsert: true, session: session ?? undefined }
+  const targetAllocations = await normalizeOrderAllocations(
+    cantidad,
+    sucursalId,
+    allocations,
+    session
   );
 
   const costoUnitario = Number(
@@ -358,32 +560,49 @@ export async function restoreConsumedStockForOrder({
       ? variante.precioCosto
       : (producto as unknown as { precioCosto?: number }).precioCosto || 0
   );
-  const valorTotalOperacion = Number((cantidad * costoUnitario).toFixed(2));
-  const saldoValorado = Number((stockActual * costoUnitario).toFixed(2));
 
-  const movimiento = await recordInventoryMovement({
-    producto,
-    variante,
-    sucursalId: targetSucursalId,
-    tipo: "DEVOLUCION",
-    cantidad,
-    stockAnterior,
-    stockActual,
-    motivo,
-    referencia,
-    userId,
-    costoUnitario,
-    valorTotalOperacion,
-    costoPromedioResultante: costoUnitario,
-    saldoValorado,
-  }, session);
+  let runningStock = stockAnterior;
+  let lastMovimiento: InventoryMovementRecord | null = null;
+  for (const alloc of targetAllocations) {
+    await NivelStock.findOneAndUpdate(
+      { sucursalId: alloc.sucursalId, varianteId: variante.varianteId },
+      {
+        $inc: { stockFisico: alloc.cantidad },
+        $setOnInsert: { productoId: producto._id, stockReservado: 0, stockMinimo: 2 },
+      },
+      { upsert: true, session: session ?? undefined }
+    );
+
+    const nextStock = runningStock + alloc.cantidad;
+    const valorTotalOperacion = Number((alloc.cantidad * costoUnitario).toFixed(2));
+    const saldoValorado = Number((nextStock * costoUnitario).toFixed(2));
+
+    lastMovimiento = await recordInventoryMovement({
+      producto,
+      variante,
+      sucursalId: alloc.sucursalId,
+      tipo: "DEVOLUCION",
+      cantidad: alloc.cantidad,
+      stockAnterior: runningStock,
+      stockActual: nextStock,
+      motivo,
+      referencia,
+      userId,
+      costoUnitario,
+      valorTotalOperacion,
+      costoPromedioResultante: costoUnitario,
+      saldoValorado,
+    }, session);
+
+    runningStock = nextStock;
+  }
 
   return {
     stockAnterior,
     stockActual,
     stockReservado: getVariantReservedStock(variante),
     availableStock: getAvailableStockForVariant(variante),
-    movimiento,
+    movimiento: lastMovimiento!,
   };
 }
 
@@ -439,6 +658,10 @@ export async function adjustInventoryStock({
     talla,
   });
 
+  const targetSucursalId = sucursalId
+    ? new mongoose.Types.ObjectId(sucursalId.toString())
+    : await getDefaultWarehouseId(session);
+
   const qty = Math.abs(cantidad);
   const stockAnterior = variante.stock;
   let stockActual = stockAnterior;
@@ -446,32 +669,6 @@ export async function adjustInventoryStock({
 
   if (tipo === "ENTRADA") {
     stockActual += qty;
-  } else if (tipo === "SALIDA") {
-    if (getAvailableStockForVariant(variante) < qty) {
-      throw new AppError("Stock insuficiente para salida", 400);
-    }
-    stockActual -= qty;
-  } else if (tipo === "AJUSTE") {
-    if (qty < stockReservado) {
-      throw new AppError(
-        "El stock fisico no puede quedar por debajo del stock reservado",
-        400
-      );
-    }
-    stockActual = qty;
-  } else {
-    throw new AppError("Tipo de movimiento inválido", 400);
-  }
-
-  variante.stock = stockActual;
-  await producto.save(session ? { session } : undefined);
-
-  const targetSucursalId = sucursalId
-    ? new mongoose.Types.ObjectId(sucursalId.toString())
-    : await getDefaultWarehouseId(session);
-
-  // Actualizar NivelStock por sucursal
-  if (tipo === "ENTRADA") {
     await NivelStock.findOneAndUpdate(
       { sucursalId: targetSucursalId, varianteId: variante.varianteId },
       {
@@ -481,15 +678,70 @@ export async function adjustInventoryStock({
       { upsert: true, session: session ?? undefined }
     );
   } else if (tipo === "SALIDA") {
+    if (getAvailableStockForVariant(variante) < qty) {
+      throw new AppError("Stock insuficiente para salida", 400);
+    }
+
+    let nivelEnSucursal = await NivelStock.findOne(
+      { sucursalId: targetSucursalId, varianteId: variante.varianteId },
+      null,
+      session ? { session } : undefined
+    );
+
+    if (!nivelEnSucursal && variante.varianteId) {
+      const totalNivelesVariante = await NivelStock.countDocuments(
+        { varianteId: variante.varianteId },
+        session ? { session } : undefined
+      );
+      if (totalNivelesVariante === 0 && Number(variante.stock || 0) >= qty) {
+        const nuevoNivel = new NivelStock({
+          sucursalId: targetSucursalId,
+          productoId: producto._id,
+          varianteId: variante.varianteId,
+          stockFisico: Math.max(0, Number(variante.stock || 0)),
+          stockReservado: 0,
+          stockMinimo: 2,
+        });
+        await nuevoNivel.save(session ? { session } : undefined);
+        nivelEnSucursal = nuevoNivel;
+      }
+    }
+
+    const stockSucursalDisp = nivelEnSucursal
+      ? Math.max(0, Number(nivelEnSucursal.stockFisico || 0) - Number(nivelEnSucursal.stockReservado || 0))
+      : 0;
+
+    if (stockSucursalDisp < qty) {
+      const sucursalDoc = await Sucursal.findById(targetSucursalId)
+        .select("nombre")
+        .session(session ?? null);
+      const nombreSucursal = sucursalDoc?.nombre || "la sucursal seleccionada";
+      throw new AppError(
+        `Stock insuficiente en ${nombreSucursal} para salida (Disponible aquí: ${stockSucursalDisp})`,
+        400
+      );
+    }
+
     await NivelStock.findOneAndUpdate(
       { sucursalId: targetSucursalId, varianteId: variante.varianteId },
-      {
-        $inc: { stockFisico: -qty },
-        $setOnInsert: { productoId: producto._id, stockReservado: 0, stockMinimo: 2 },
-      },
-      { upsert: true, session: session ?? undefined }
+      { $inc: { stockFisico: -qty } },
+      { session: session ?? undefined }
     );
+    stockActual -= qty;
   } else if (tipo === "AJUSTE") {
+    const nivelActual = await NivelStock.findOne(
+      { sucursalId: targetSucursalId, varianteId: variante.varianteId },
+      null,
+      session ? { session } : undefined
+    );
+    const reservadoSucursal = Number(nivelActual?.stockReservado || 0);
+    if (qty < reservadoSucursal) {
+      throw new AppError(
+        "El stock fisico en la sucursal no puede quedar por debajo del stock reservado",
+        400
+      );
+    }
+
     await NivelStock.findOneAndUpdate(
       { sucursalId: targetSucursalId, varianteId: variante.varianteId },
       {
@@ -498,7 +750,28 @@ export async function adjustInventoryStock({
       },
       { upsert: true, session: session ?? undefined }
     );
+
+    const todosNiveles = await NivelStock.find(
+      { varianteId: variante.varianteId },
+      { stockFisico: 1 },
+      session ? { session } : undefined
+    ).lean();
+    stockActual = todosNiveles.reduce(
+      (sum, n) => sum + Math.max(0, Number(n.stockFisico || 0)),
+      0
+    );
+    if (stockActual < stockReservado) {
+      throw new AppError(
+        "El stock fisico no puede quedar por debajo del stock reservado",
+        400
+      );
+    }
+  } else {
+    throw new AppError("Tipo de movimiento inválido", 400);
   }
+
+  variante.stock = stockActual;
+  await producto.save(session ? { session } : undefined);
 
   const cantidadMovimiento =
     tipo === "AJUSTE" ? Math.abs(stockActual - stockAnterior) : qty;
@@ -794,9 +1067,9 @@ export async function reclassifyInventoryVariant(
 
   const stockSucursalDisponibleOrigen = nivelOrigen
     ? Math.max(
-        0,
-        Number(nivelOrigen.stockFisico || 0) - Number(nivelOrigen.stockReservado || 0)
-      )
+      0,
+      Number(nivelOrigen.stockFisico || 0) - Number(nivelOrigen.stockReservado || 0)
+    )
     : 0;
 
   if (stockSucursalDisponibleOrigen < qty) {
@@ -969,11 +1242,11 @@ export async function reclassifyInventoryVariant(
     destinoStockAnterior <= 0 || costoDestinoAnterior <= 0
       ? costoOrigen
       : Number(
-          (
-            (destinoStockAnterior * costoDestinoAnterior + qty * costoOrigen) /
-            destinoStockActual
-          ).toFixed(2)
-        );
+        (
+          (destinoStockAnterior * costoDestinoAnterior + qty * costoOrigen) /
+          destinoStockActual
+        ).toFixed(2)
+      );
 
   varianteOrigen.stock = origenStockActual;
   varianteDestino.stock = destinoStockActual;
@@ -1007,12 +1280,10 @@ export async function reclassifyInventoryVariant(
     input.referencia?.trim() ||
     `RECLASIF-${Date.now().toString(36).toUpperCase()}`;
 
-  const etiquetaOrigen = `${varianteOrigen.color}${
-    varianteOrigen.colorSecundario ? `/${varianteOrigen.colorSecundario}` : ""
-  } T.${varianteOrigen.talla}`;
-  const etiquetaDestino = `${varianteDestino.color}${
-    varianteDestino.colorSecundario ? `/${varianteDestino.colorSecundario}` : ""
-  } T.${varianteDestino.talla}`;
+  const etiquetaOrigen = `${varianteOrigen.color}${varianteOrigen.colorSecundario ? `/${varianteOrigen.colorSecundario}` : ""
+    } T.${varianteOrigen.talla}`;
+  const etiquetaDestino = `${varianteDestino.color}${varianteDestino.colorSecundario ? `/${varianteDestino.colorSecundario}` : ""
+    } T.${varianteDestino.talla}`;
 
   const motivoBase = input.motivo?.trim();
   const motivoSalida = motivoBase

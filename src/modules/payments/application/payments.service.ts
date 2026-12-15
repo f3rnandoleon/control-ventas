@@ -257,6 +257,7 @@ async function consumeStockForPedido(
         motivo: "Pedido web confirmado",
         referencia: "ORDER_PAYMENT_CONFIRM",
         sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+        allocations: (item as unknown as { asignacionesStock?: Array<{ sucursalId: mongoose.Types.ObjectId | string; cantidad: number }> }).asignacionesStock,
       },
       session
     );
@@ -603,6 +604,7 @@ export async function failPaymentTransaction(
             variante,
             cantidad: item.cantidad,
             sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+            allocations: (item as unknown as { asignacionesStock?: Array<{ sucursalId: mongoose.Types.ObjectId | string; cantidad: number }> }).asignacionesStock,
           },
           session
         );
@@ -691,6 +693,7 @@ export async function refundPaymentTransaction(
               motivo: input.motivo || "Reembolso de pedido",
               referencia: "ORDER_PAYMENT_REFUND",
               sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+              allocations: (item as unknown as { asignacionesStock?: Array<{ sucursalId: mongoose.Types.ObjectId | string; cantidad: number }> }).asignacionesStock,
             },
             session
           );
@@ -715,6 +718,7 @@ export async function refundPaymentTransaction(
               variante,
               cantidad: item.cantidad,
               sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+              allocations: (item as unknown as { asignacionesStock?: Array<{ sucursalId: mongoose.Types.ObjectId | string; cantidad: number }> }).asignacionesStock,
             },
             session
           );
@@ -961,29 +965,29 @@ export async function getPaymentByReviewToken(
   const includeStaffDetails = options.includeStaffDetails === true;
   const publicSnapshotEntrega = pedido.snapshotEntrega
     ? {
-        metodo: pedido.snapshotEntrega.metodo,
-        departamento: pedido.snapshotEntrega.departamento,
-        ciudad: pedido.snapshotEntrega.ciudad,
-        empresaEnvio: pedido.snapshotEntrega.empresaEnvio,
-        sucursal: pedido.snapshotEntrega.sucursal,
-      }
+      metodo: pedido.snapshotEntrega.metodo,
+      departamento: pedido.snapshotEntrega.departamento,
+      ciudad: pedido.snapshotEntrega.ciudad,
+      empresaEnvio: pedido.snapshotEntrega.empresaEnvio,
+      sucursal: pedido.snapshotEntrega.sucursal,
+    }
     : null;
   const staffSnapshotEntrega = pedido.snapshotEntrega
     ? {
-        metodo: pedido.snapshotEntrega.metodo,
-        puntoRecojo: pedido.snapshotEntrega.puntoRecojo,
-        direccion: pedido.snapshotEntrega.direccion,
-        telefono: pedido.snapshotEntrega.telefono,
-        nombreDestinatario: pedido.snapshotEntrega.nombreDestinatario,
-        programadoPara: pedido.snapshotEntrega.programadoPara,
-        departamento: pedido.snapshotEntrega.departamento,
-        ciudad: pedido.snapshotEntrega.ciudad,
-        empresaEnvio: pedido.snapshotEntrega.empresaEnvio,
-        sucursal: pedido.snapshotEntrega.sucursal,
-        nombreRemitente: pedido.snapshotEntrega.nombreRemitente,
-        ciRemitente: pedido.snapshotEntrega.ciRemitente,
-        telefonoRemitente: pedido.snapshotEntrega.telefonoRemitente,
-      }
+      metodo: pedido.snapshotEntrega.metodo,
+      puntoRecojo: pedido.snapshotEntrega.puntoRecojo,
+      direccion: pedido.snapshotEntrega.direccion,
+      telefono: pedido.snapshotEntrega.telefono,
+      nombreDestinatario: pedido.snapshotEntrega.nombreDestinatario,
+      programadoPara: pedido.snapshotEntrega.programadoPara,
+      departamento: pedido.snapshotEntrega.departamento,
+      ciudad: pedido.snapshotEntrega.ciudad,
+      empresaEnvio: pedido.snapshotEntrega.empresaEnvio,
+      sucursal: pedido.snapshotEntrega.sucursal,
+      nombreRemitente: pedido.snapshotEntrega.nombreRemitente,
+      ciRemitente: pedido.snapshotEntrega.ciRemitente,
+      telefonoRemitente: pedido.snapshotEntrega.telefonoRemitente,
+    }
     : null;
 
   return {
@@ -1012,17 +1016,17 @@ export async function getPaymentByReviewToken(
       createdAt: pedido.createdAt,
       ...(includeStaffDetails
         ? {
-            notas: pedido.notas,
-            snapshotCliente: pedido.snapshotCliente
-              ? {
-                  nombreCompleto: pedido.snapshotCliente.nombreCompleto,
-                  email: pedido.snapshotCliente.email,
-                  telefono: pedido.snapshotCliente.telefono,
-                  tipoDocumento: pedido.snapshotCliente.tipoDocumento,
-                  numeroDocumento: pedido.snapshotCliente.numeroDocumento,
-                }
-              : null,
-          }
+          notas: pedido.notas,
+          snapshotCliente: pedido.snapshotCliente
+            ? {
+              nombreCompleto: pedido.snapshotCliente.nombreCompleto,
+              email: pedido.snapshotCliente.email,
+              telefono: pedido.snapshotCliente.telefono,
+              tipoDocumento: pedido.snapshotCliente.tipoDocumento,
+              numeroDocumento: pedido.snapshotCliente.numeroDocumento,
+            }
+            : null,
+        }
         : {}),
       snapshotEntrega: includeStaffDetails
         ? staffSnapshotEntrega
@@ -1108,7 +1112,16 @@ export async function rejectPaymentByToken(
         if (!producto) continue;
         const variante = findVariantByIdentity(producto.variantes as Variante[], { varianteId: item.variante.varianteId, color: item.variante.color, colorSecundario: item.variante.colorSecundario, talla: item.variante.talla });
         if (!variante) continue;
-        await releaseReservedStockForOrder({ producto, variante, cantidad: item.cantidad }, session);
+        await releaseReservedStockForOrder(
+          {
+            producto,
+            variante,
+            cantidad: item.cantidad,
+            sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+            allocations: (item as unknown as { asignacionesStock?: Array<{ sucursalId: mongoose.Types.ObjectId | string; cantidad: number }> }).asignacionesStock,
+          },
+          session
+        );
       }
     }
     payment.estado = "FAILED"; payment.falladoEn = new Date();

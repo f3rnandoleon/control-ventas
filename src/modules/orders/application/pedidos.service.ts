@@ -14,6 +14,8 @@ import {
     getWebDispatchBranchId,
     getAvailableWebStockForVariant,
     getAvailableStockInBranch,
+    allocateWebStockForVariant,
+    type BranchStockAllocation,
 } from "@/modules/inventory/application/branch-stock.service";
 import {
     resolveDefaultAccountForPayment,
@@ -68,8 +70,8 @@ import {
     revertPromotionsForOrder,
 } from "@/modules/promotions/application/promotions.service";
 import {
-  roundMoney,
-  type EngineLineInput,
+    roundMoney,
+    type EngineLineInput,
 } from "@/modules/promotions/domain/promotion-engine";
 
 export { hashReservationToken, verifyReservationToken };
@@ -90,6 +92,7 @@ function createReservationExpirationDate(minutes = 15) {
 
 async function releasePedidoReservation(pedido: {
     _id?: string | mongoose.Types.ObjectId;
+    sucursalId?: mongoose.Types.ObjectId | string | null;
     items: Array<{
         productoId: string | mongoose.Types.ObjectId;
         variante: {
@@ -99,6 +102,10 @@ async function releasePedidoReservation(pedido: {
             talla: string;
         };
         cantidad: number;
+        asignacionesStock?: Array<{
+            sucursalId: mongoose.Types.ObjectId | string;
+            cantidad: number;
+        }>;
     }>;
 }, session?: mongoose.ClientSession) {
     for (const item of pedido.items) {
@@ -129,7 +136,8 @@ async function releasePedidoReservation(pedido: {
             producto,
             variante,
             cantidad: item.cantidad,
-            sucursalId: (pedido as unknown as { sucursalId?: mongoose.Types.ObjectId }).sucursalId,
+            sucursalId: pedido.sucursalId || undefined,
+            allocations: item.asignacionesStock,
         }, session);
     }
 }
@@ -148,6 +156,10 @@ async function restoreConsumedPedidoStock(
                 talla: string;
             };
             cantidad: number;
+            asignacionesStock?: Array<{
+                sucursalId: mongoose.Types.ObjectId | string;
+                cantidad: number;
+            }>;
         }>;
     },
     actorId: string,
@@ -178,6 +190,7 @@ async function restoreConsumedPedidoStock(
                     `Cancelación de pedido pagado ${pedido.numeroPedido || ""}`.trim(),
                 referencia: options.referencia || "ORDER_CANCEL_REFUND",
                 sucursalId: pedido.sucursalId || undefined,
+                allocations: item.asignacionesStock,
             },
             session
         );
@@ -890,6 +903,7 @@ export async function crearPedidoCheckout(
                 sku?: string;
                 imagen?: string;
             };
+            asignacionesStock: BranchStockAllocation[];
             engineLine: EngineLineInput;
         }> = [];
 
@@ -930,12 +944,21 @@ export async function crearPedidoCheckout(
                     );
                 }
 
+                const allocations = await allocateWebStockForVariant({
+                    productoId: producto._id,
+                    varianteId: varId,
+                    cantidad: itemInput.cantidad,
+                    preferredBranchId: webDispatchBranchId,
+                    session,
+                });
+
                 await reserveStockForOrder(
                     {
                         producto,
                         variante,
                         cantidad: itemInput.cantidad,
-                        sucursalId: webDispatchBranchId,
+                        sucursalId: allocations[0]?.sucursalId || webDispatchBranchId,
+                        allocations,
                     },
                     session
                 );
@@ -958,6 +981,7 @@ export async function crearPedidoCheckout(
                         sku: producto.sku,
                         imagen: (variante.imagenes && variante.imagenes[0]) || variante.imagen || producto.imagen,
                     },
+                    asignacionesStock: allocations,
                     engineLine: {
                         productoId: producto._id.toString(),
                         varianteId: variante.varianteId,
@@ -984,12 +1008,23 @@ export async function crearPedidoCheckout(
                         400
                     );
                 }
+
+                const varId = variante.varianteId || String((variante as unknown as { _id?: unknown })._id || "");
+                const allocations = await allocateWebStockForVariant({
+                    productoId: producto._id,
+                    varianteId: varId,
+                    cantidad: cartItem.cantidad,
+                    preferredBranchId: webDispatchBranchId,
+                    session,
+                });
+
                 await reserveStockForOrder(
                     {
                         producto,
                         variante,
                         cantidad: cartItem.cantidad,
-                        sucursalId: webDispatchBranchId,
+                        sucursalId: allocations[0]?.sucursalId || webDispatchBranchId,
+                        allocations,
                     },
                     session
                 );
@@ -1010,6 +1045,7 @@ export async function crearPedidoCheckout(
                         sku: producto.sku,
                         imagen: cartItem.productoSnapshot.imagen,
                     },
+                    asignacionesStock: allocations,
                     engineLine: {
                         productoId: producto._id.toString(),
                         varianteId: variante.varianteId,
@@ -1052,7 +1088,7 @@ export async function crearPedidoCheckout(
         if (cuponCodigoFinal && !pricingEvaluation.cuponValido) {
             throw new AppError(
                 pricingEvaluation.cuponErrorMensaje ||
-                    `El cupón "${cuponCodigoFinal}" no es válido para este pedido`,
+                `El cupón "${cuponCodigoFinal}" no es válido para este pedido`,
                 400
             );
         }
@@ -1073,8 +1109,21 @@ export async function crearPedidoCheckout(
                 totalLineaNeto: evaluated.totalLineaNeto,
                 precioCosto: evaluated.precioCosto,
                 ganancia: evaluated.gananciaNeta,
+                asignacionesStock: prepared.asignacionesStock,
             };
         });
+
+        const uniqueAllocatedBranchIds = Array.from(
+            new Set(
+                rawPreparedItems.flatMap((prepared) =>
+                    prepared.asignacionesStock.map((a) => a.sucursalId.toString())
+                )
+            )
+        );
+        const resolvedOrderBranchId =
+            uniqueAllocatedBranchIds.length === 1
+                ? new mongoose.Types.ObjectId(uniqueAllocatedBranchIds[0])
+                : webDispatchBranchId;
 
         const subtotal = pricingEvaluation.subtotalLista;
         const costoEnvio = pricingEvaluation.costoEnvioOriginal;
@@ -1129,7 +1178,7 @@ export async function crearPedidoCheckout(
         const pedido = await pedidosRepository.create({
             numeroPedido: createPedidoNumber("WEB"),
             canal: "WEB",
-            sucursalId: webDispatchBranchId,
+            sucursalId: resolvedOrderBranchId,
             estadoPedido: "PENDING_PAYMENT",
             estadoPago: "PENDING",
             estadoEntrega,
@@ -1262,9 +1311,17 @@ async function prepareDirectOrSocialItems(
         });
 
         if (!variante) throw new AppError("Variante no encontrada", 404);
-        if (getAvailableStockForVariant(variante) < item.cantidad) {
-            throw new AppError("Stock insuficiente", 400);
+        const stockDisponibleGlobal = getAvailableStockForVariant(variante);
+        if (stockDisponibleGlobal < item.cantidad) {
+            throw new AppError(
+                `Stock insuficiente para ${producto.nombre} (${variante.color} - Talla ${variante.talla}). Disponible: ${stockDisponibleGlobal}, Solicitado: ${item.cantidad}`,
+                400
+            );
         }
+
+        const itemAllocations: BranchStockAllocation[] = [
+            { sucursalId: params.sucursalId, cantidad: item.cantidad },
+        ];
 
         if (params.stockMode === "CONSUME") {
             await consumeStockForSale(
@@ -1304,6 +1361,7 @@ async function prepareDirectOrSocialItems(
                     variante,
                     cantidad: item.cantidad,
                     sucursalId: params.sucursalId,
+                    allocations: itemAllocations,
                 },
                 session
             );
@@ -1336,6 +1394,7 @@ async function prepareDirectOrSocialItems(
             precioUnitario,
             totalLinea,
             precioCosto,
+            asignacionesStock: itemAllocations,
         });
     }
 
@@ -1352,7 +1411,7 @@ async function prepareDirectOrSocialItems(
                     ? roundMoney(Math.min(item.totalLinea, descuentoAplicado - descuentoAsignado))
                     : roundMoney(
                         Math.min(item.totalLinea, (descuentoAplicado * item.totalLinea) / subtotal)
-                      );
+                    );
         descuentoAsignado = roundMoney(descuentoAsignado + descuentoProrrateado);
         const totalLineaNeto = roundMoney(Math.max(0, item.totalLinea - descuentoProrrateado));
         const costoLinea = roundMoney(item.precioCosto * item.cantidad);
@@ -1385,6 +1444,12 @@ export async function crearVentaDirecta(
     payload: CreatePedidoInput
 ) {
     await connectDB();
+
+    if (payload.items.length > 0) {
+        await releaseExpiredReservationsForProductIds(
+            payload.items.map((item) => item.productoId)
+        );
+    }
 
     return runInTransaction(async (session) => {
         const targetSucursalId = await resolveSaleBranchId(actor.id, payload.sucursalId, session);

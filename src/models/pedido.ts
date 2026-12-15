@@ -70,6 +70,26 @@ const pedidoItemSchema = new Schema(
       type: Number,
       required: true,
     },
+    asignacionesStock: {
+      type: [
+        new Schema(
+          {
+            sucursalId: {
+              type: Types.ObjectId,
+              ref: "Sucursal",
+              required: true,
+            },
+            cantidad: {
+              type: Number,
+              required: true,
+              min: 1,
+            },
+          },
+          { _id: false }
+        ),
+      ],
+      default: undefined,
+    },
   },
   { _id: false }
 );

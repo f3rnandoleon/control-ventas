@@ -88,6 +88,116 @@ export interface WebVariantStock {
   stockDisponible: number;
 }
 
+export interface BranchStockAllocation {
+  sucursalId: mongoose.Types.ObjectId;
+  cantidad: number;
+}
+
+/**
+ * Selecciona la(s) sucursal(es) elegibles para despacho web que realmente poseen stock disponible
+ * para cubrir la cantidad solicitada, evitando asignar reservas o salidas a una sucursal sin existencias.
+ * Prioriza preferredBranchId (por defecto Almacén Principal elegible) si cubre el pedido, luego una
+ * sucursal única que pueda cubrir todo sin dividir, y finalmente combina sucursales elegibles con stock.
+ */
+export async function allocateWebStockForVariant({
+  productoId,
+  varianteId,
+  cantidad,
+  preferredBranchId,
+  session,
+}: {
+  productoId: string | mongoose.Types.ObjectId;
+  varianteId: string;
+  cantidad: number;
+  preferredBranchId?: mongoose.Types.ObjectId | string;
+  session?: ClientSession;
+}): Promise<BranchStockAllocation[]> {
+  await connectDB();
+
+  const qty = Math.floor(Number(cantidad || 0));
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new AppError("Cantidad inválida para asignación de stock", 400);
+  }
+
+  const fallbackBranchId = preferredBranchId
+    ? new mongoose.Types.ObjectId(preferredBranchId.toString())
+    : await getWebDispatchBranchId(session);
+
+  // Si el producto no tiene control por NivelStock (legacy), asignar a la sucursal de despacho web por defecto
+  const hasTrackedLevels = await NivelStock.exists({ productoId }).session(
+    session ?? null
+  );
+  if (!hasTrackedLevels) {
+    return [{ sucursalId: fallbackBranchId, cantidad: qty }];
+  }
+
+  const eligibleBranchIds = await getWebEligibleBranchIds(session);
+  const niveles = await NivelStock.find(
+    {
+      productoId,
+      varianteId,
+      sucursalId: { $in: eligibleBranchIds },
+    },
+    null,
+    session ? { session } : undefined
+  ).lean();
+
+  const preferredIdStr = fallbackBranchId.toString();
+  const candidates = niveles
+    .map((n) => ({
+      sucursalId: new mongoose.Types.ObjectId(n.sucursalId.toString()),
+      disponible: Math.max(
+        0,
+        Number(n.stockFisico || 0) - Number(n.stockReservado || 0)
+      ),
+    }))
+    .filter((c) => c.disponible > 0);
+
+  // 1. Si la sucursal preferida cubre la totalidad, usarla directamente
+  const preferredCandidate = candidates.find(
+    (c) => c.sucursalId.toString() === preferredIdStr && c.disponible >= qty
+  );
+  if (preferredCandidate) {
+    return [{ sucursalId: preferredCandidate.sucursalId, cantidad: qty }];
+  }
+
+  // 2. Si otra única sucursal elegible cubre la totalidad, evitar dividir el ítem
+  const singleBranchCandidate = candidates
+    .filter((c) => c.disponible >= qty)
+    .sort((a, b) => b.disponible - a.disponible)[0];
+  if (singleBranchCandidate) {
+    return [{ sucursalId: singleBranchCandidate.sucursalId, cantidad: qty }];
+  }
+
+  // 3. Combinar sucursales elegibles priorizando la preferida y luego mayor disponibilidad
+  const ordered = [...candidates].sort((a, b) => {
+    const aPref = a.sucursalId.toString() === preferredIdStr ? 1 : 0;
+    const bPref = b.sucursalId.toString() === preferredIdStr ? 1 : 0;
+    if (aPref !== bPref) return bPref - aPref;
+    return b.disponible - a.disponible;
+  });
+
+  const allocations: BranchStockAllocation[] = [];
+  let remaining = qty;
+  for (const candidate of ordered) {
+    if (remaining <= 0) break;
+    const take = Math.min(remaining, candidate.disponible);
+    if (take > 0) {
+      allocations.push({ sucursalId: candidate.sucursalId, cantidad: take });
+      remaining -= take;
+    }
+  }
+
+  if (remaining > 0) {
+    throw new AppError(
+      "Stock insuficiente en sucursales de despacho web para la cantidad solicitada",
+      400
+    );
+  }
+
+  return allocations;
+}
+
 /**
  * Obtiene el mapa de existencias consolidadas únicamente entre sucursales autorizadas para despacho web.
  * Devuelve un Map con estructura: Map<productoId, Map<varianteId, WebVariantStock>>

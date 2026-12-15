@@ -6,7 +6,6 @@ import Producto from "@/models/producto";
 import TransaccionPago from "@/models/transaccionPago";
 import PerfilCliente from "@/models/perfilCliente";
 import User from "@/models/user";
-import NivelStock from "@/models/nivelStock";
 import { catalogRepository } from "@/modules/catalog/infrastructure/catalog.repository";
 import { deliveryOptionsRepository } from "@/modules/delivery-options/infrastructure/delivery-options.repository";
 import { runInTransaction } from "@/shared/db/runTransaction";
@@ -20,10 +19,15 @@ import type {
 } from "@/schemas/whatsapp-integration.schema";
 import { getVariantPricing } from "@/utils/pricing";
 import {
+  allocateWebStockForVariant,
   getAvailableWebStockForVariant,
   getWebDispatchBranchId,
   getWebStockMapForProducts,
+  type BranchStockAllocation,
 } from "@/modules/inventory/application/branch-stock.service";
+import { reserveStockForOrder } from "@/modules/inventory/application/inventory.service";
+import { findVariantByIdentity } from "@/utils/varianteIdentity";
+import type { Variante } from "@/types/producto";
 
 const BANK_SOL_QR_IMAGE =
   "https://res.cloudinary.com/dq1jeikev/image/upload/v1777964054/comprobante_xvdhuf.jpg";
@@ -189,12 +193,11 @@ export function buildWhatsAppOrderResponse(
     `*Subtotal:* Bs ${(pedido.subtotal || 0).toFixed(2)}\n` +
     `*Envío:* Bs ${(pedido.costoEnvio || 0).toFixed(2)}\n` +
     `*Total a Pagar:* Bs ${(pedido.total || 0).toFixed(2)}\n` +
-    `*Reserva válida hasta:* ${
-      pedido.reservaExpiraEn
-        ? new Date(pedido.reservaExpiraEn).toLocaleString("es-BO", {
-            timeZone: "America/La_Paz",
-          })
-        : "N/A"
+    `*Reserva válida hasta:* ${pedido.reservaExpiraEn
+      ? new Date(pedido.reservaExpiraEn).toLocaleString("es-BO", {
+        timeZone: "America/La_Paz",
+      })
+      : "N/A"
     }`;
 
   return {
@@ -351,26 +354,73 @@ export async function createWhatsAppOrder(input: CreateWhatsAppOrderInput) {
   // 5. Transactional Order & Payment Creation
   const { pedido, pago } = await runInTransaction(async (session) => {
     const webDispatchBranchId = await getWebDispatchBranchId(session);
+    const itemAllocationsMap = new Map<number, BranchStockAllocation[]>();
 
-    // Reserve stock on variant documents and branch NivelStock
-    for (const itemProc of itemsProcesados) {
+    // Reserve stock atomically on the web-eligible branch(es) that actually hold stock
+    for (let idx = 0; idx < itemsProcesados.length; idx++) {
+      const itemProc = itemsProcesados[idx];
+      const productoTx = await Producto.findById(itemProc.producto._id).session(session);
+      if (!productoTx || productoTx.estado === "INACTIVO") {
+        throw new AppError(`Producto no disponible (${itemProc.producto.nombre})`, 400);
+      }
+
       const varId = itemProc.variante.varianteId || String(itemProc.variante._id);
-      await NivelStock.findOneAndUpdate(
-        { sucursalId: webDispatchBranchId, varianteId: varId },
-        { $inc: { stockReservado: itemProc.cantidad } },
-        { session }
+      const varianteTx = findVariantByIdentity(
+        (productoTx.variantes || []) as unknown as Variante[],
+        {
+          varianteId: varId,
+          color: itemProc.variante.color,
+          colorSecundario: itemProc.variante.colorSecundario,
+          talla: itemProc.variante.talla,
+        }
       );
 
-      itemProc.variante.stockReservado =
-        (itemProc.variante.stockReservado || 0) + itemProc.cantidad;
-      await itemProc.producto.save({ session });
+      if (!varianteTx) {
+        throw new AppError(
+          `Variante no encontrada para ${productoTx.nombre}`,
+          400
+        );
+      }
+
+      const allocations = await allocateWebStockForVariant({
+        productoId: productoTx._id,
+        varianteId: varianteTx.varianteId || varId,
+        cantidad: itemProc.cantidad,
+        preferredBranchId: webDispatchBranchId,
+        session,
+      });
+
+      await reserveStockForOrder(
+        {
+          producto: productoTx,
+          variante: varianteTx,
+          cantidad: itemProc.cantidad,
+          sucursalId: allocations[0]?.sucursalId || webDispatchBranchId,
+          allocations,
+        },
+        session
+      );
+
+      itemAllocationsMap.set(idx, allocations);
     }
+
+    const uniqueAllocatedBranches = Array.from(
+      new Set(
+        Array.from(itemAllocationsMap.values()).flatMap((allocs) =>
+          allocs.map((a) => a.sucursalId.toString())
+        )
+      )
+    );
+    const resolvedOrderBranchId =
+      uniqueAllocatedBranches.length === 1
+        ? new mongoose.Types.ObjectId(uniqueAllocatedBranches[0])
+        : webDispatchBranchId;
 
     const numeroPedido = generateOrderedId("P");
     const nuevoPedido = new Pedido({
       numeroPedido,
       canal: "WHATSAPP",
-      sucursalId: webDispatchBranchId,
+      sucursalId: resolvedOrderBranchId,
       estadoPedido: "PENDING_PAYMENT",
       estadoPago: "PENDING",
       estadoEntrega: "PENDING",
@@ -391,7 +441,7 @@ export async function createWhatsAppOrder(input: CreateWhatsAppOrderInput) {
         numeroDocumento: null,
       },
       snapshotEntrega,
-      items: itemsProcesados.map((itemProc) => ({
+      items: itemsProcesados.map((itemProc, idx) => ({
         productoId: itemProc.producto._id,
         variante: {
           varianteId:
@@ -416,6 +466,9 @@ export async function createWhatsAppOrder(input: CreateWhatsAppOrderInput) {
         totalLinea: itemProc.totalLinea,
         precioCosto: itemProc.precioCosto,
         ganancia: itemProc.ganancia,
+        asignacionesStock: itemAllocationsMap.get(idx) || [
+          { sucursalId: resolvedOrderBranchId, cantidad: itemProc.cantidad },
+        ],
       })),
       subtotal,
       costoEnvio,
@@ -796,9 +849,9 @@ export async function searchWhatsAppProducts(filters: WhatsAppProductSearchInput
         imagen: img,
         medidasResumen: v.medidas
           ? {
-              anchoPecho: v.medidas.anchoPecho,
-              largoTotal: v.medidas.largoTotal,
-            }
+            anchoPecho: v.medidas.anchoPecho,
+            largoTotal: v.medidas.largoTotal,
+          }
           : undefined,
       });
     }
