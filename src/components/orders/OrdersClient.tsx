@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { Pedido } from "@/types/pedido";
 import OrderDetailModal from "./modals/OrderDetailModal";
@@ -19,7 +19,19 @@ const FILTER_TABS = [
   "CANCELLED",
 ] as const;
 
-const filterLabelMap: Record<(typeof FILTER_TABS)[number], string> = {
+type FilterTab = (typeof FILTER_TABS)[number];
+
+const CHANNEL_OPTIONS = [
+  { value: "TODOS", label: "Todos los canales" },
+  { value: "WEB", label: "🌐 Web" },
+  { value: "WHATSAPP", label: "💬 WhatsApp" },
+  { value: "TIKTOK", label: "🎵 TikTok" },
+  { value: "FACEBOOK", label: "📘 Facebook" },
+  { value: "TIENDA", label: "🏬 Mostrador" },
+  { value: "APP_QR", label: "📱 App QR" },
+] as const;
+
+const filterLabelMap: Record<FilterTab, string> = {
   TODOS: "Todos",
   PENDING_PAYMENT: "Pendientes de Pago",
   CONFIRMED: "Por Entregar",
@@ -27,32 +39,82 @@ const filterLabelMap: Record<(typeof FILTER_TABS)[number], string> = {
   CANCELLED: "Cancelados/Rechazados",
 };
 
+const EMPTY_COUNTS: Record<FilterTab, number> = {
+  TODOS: 0,
+  PENDING_PAYMENT: 0,
+  CONFIRMED: 0,
+  DELIVERED: 0,
+  CANCELLED: 0,
+};
+
 export default function OrdersClient() {
   const [pedidos, setPedidos] = useState<Pedido[]>([]);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<(typeof FILTER_TABS)[number]>("TODOS");
+  const [tab, setTab] = useState<FilterTab>("TODOS");
+  const [canal, setCanal] = useState<string>("TODOS");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
+  const [totalOrders, setTotalOrders] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [counts, setCounts] = useState<Record<FilterTab, number>>(EMPTY_COUNTS);
   const [selectedOrder, setSelectedOrder] = useState<Pedido | null>(null);
-  const itemsPerPage = 10;
+  const itemsPerPage = 15;
 
-  const fetchPedidos = async () => {
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [tab, canal, debouncedSearch]);
+
+  const fetchPedidos = useCallback(async (signal?: AbortSignal) => {
     try {
       setLoading(true);
-      const res = await fetch("/api/pedidos");
+      const params = new URLSearchParams({
+        page: String(currentPage),
+        limit: String(itemsPerPage),
+        status: tab,
+      });
+      if (canal !== "TODOS") params.set("canal", canal);
+      if (debouncedSearch) params.set("search", debouncedSearch);
+
+      const res = await fetch(`/api/pedidos?${params.toString()}`, { signal });
       if (!res.ok) throw new Error("Error al cargar pedidos");
       const data = await res.json();
-      setPedidos(data);
+
+      if (Array.isArray(data)) {
+        setPedidos(data);
+        setTotalOrders(data.length);
+        setTotalPages(Math.max(1, Math.ceil(data.length / itemsPerPage)));
+      } else {
+        setPedidos(Array.isArray(data.items) ? data.items : []);
+        setTotalOrders(Number(data.total || 0));
+        setTotalPages(Math.max(1, Number(data.totalPages || 1)));
+        if (data.counts) {
+          setCounts(data.counts);
+        }
+      }
     } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
       console.error(err);
       toast.error("Error al cargar pedidos");
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
-  };
+  }, [currentPage, itemsPerPage, tab, canal, debouncedSearch]);
 
   useEffect(() => {
-    fetchPedidos();
-  }, []);
+    const controller = new AbortController();
+    fetchPedidos(controller.signal);
+    return () => controller.abort();
+  }, [fetchPedidos]);
 
   const handleConfirmForDelivery = async (pedidoId: string) => {
     if (!confirm("¿Confirmar este pedido para entrega? La reserva de stock se asegurará indefinidamente.")) {
@@ -191,31 +253,46 @@ export default function OrdersClient() {
     }
   };
 
-  const filteredOrders = pedidos.filter((order) => {
-    if (tab === "PENDING_PAYMENT") return order.estadoPedido === "PENDING_PAYMENT";
-    if (tab === "CONFIRMED") {
-      return ["CONFIRMED", "READY", "IN_TRANSIT"].includes(order.estadoPedido);
-    }
-    if (tab === "DELIVERED") return order.estadoPedido === "DELIVERED";
-    if (tab === "CANCELLED") return order.estadoPedido === "CANCELLED";
-    return true;
-  });
-
-  const totalPages = Math.ceil(filteredOrders.length / itemsPerPage);
-  const paginatedOrders = filteredOrders.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
-  );
+  const paginatedOrders = pedidos;
+  const rangeStart = totalOrders === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1;
+  const rangeEnd = Math.min(currentPage * itemsPerPage, totalOrders);
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
-        <h1 className="text-2xl font-bold tracking-tight">Gestion de Pedidos Web</h1>
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">Gestión de Pedidos</h1>
+          <p className="text-xs mt-1" style={{ color: "var(--muted)" }}>
+            Historial completo de pedidos y reservas de todos los canales ({counts.TODOS} en total)
+          </p>
+        </div>
+
+        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+          <input
+            type="search"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Buscar # pedido, cliente o teléfono..."
+            className="input w-full sm:w-64 py-2 text-sm"
+          />
+          <select
+            value={canal}
+            onChange={(e) => setCanal(e.target.value)}
+            className="input w-full sm:w-44 py-2 text-sm cursor-pointer"
+          >
+            {CHANNEL_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       <div className="flex gap-2 overflow-x-auto pb-2">
         {FILTER_TABS.map((filterTab) => {
           const isActive = tab === filterTab;
+          const count = counts[filterTab] ?? 0;
 
           return (
             <button
@@ -224,7 +301,7 @@ export default function OrdersClient() {
                 setTab(filterTab);
                 setCurrentPage(1);
               }}
-              className="rounded-lg border px-4 py-2 text-sm font-medium whitespace-nowrap transition-colors"
+              className="inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium whitespace-nowrap transition-colors cursor-pointer"
               style={{
                 background: isActive ? "var(--card-strong)" : "var(--subcard)",
                 color: isActive ? "var(--foreground)" : "var(--muted)",
@@ -232,7 +309,18 @@ export default function OrdersClient() {
                 boxShadow: isActive ? "var(--shadow-soft)" : "none",
               }}
             >
-              {filterLabelMap[filterTab]}
+              <span>{filterLabelMap[filterTab]}</span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+                  filterTab === "CONFIRMED" && count > 0
+                    ? "bg-blue-500/20 text-blue-600 dark:text-blue-300"
+                    : filterTab === "PENDING_PAYMENT" && count > 0
+                      ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                      : "bg-slate-500/15"
+                }`}
+              >
+                {count}
+              </span>
             </button>
           );
         })}
@@ -459,43 +547,45 @@ export default function OrdersClient() {
           </table>
         </div>
 
-        {totalPages > 1 && (
+        {totalOrders > 0 && (
           <div
-            className="flex items-center justify-between border-t px-6 py-4"
+            className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-t px-6 py-4"
             style={{
               borderColor: "var(--border)",
               background: "var(--subcard)",
             }}
           >
             <div className="text-sm" style={{ color: "var(--muted)" }}>
-              Mostrando pagina {currentPage} de {totalPages}
+              Mostrando {rangeStart}–{rangeEnd} de {totalOrders} pedidos · Página {currentPage} de {totalPages}
             </div>
-            <div className="flex space-x-2">
-              <button
-                onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}
-                disabled={currentPage === 1}
-                className="rounded border px-3 py-1.5 text-sm font-medium disabled:opacity-50"
-                style={{
-                  borderColor: "var(--border)",
-                  color: "var(--foreground)",
-                  background: "var(--card-strong)",
-                }}
-              >
-                Anterior
-              </button>
-              <button
-                onClick={() => setCurrentPage((page) => Math.min(totalPages, page + 1))}
-                disabled={currentPage === totalPages}
-                className="rounded border px-3 py-1.5 text-sm font-medium disabled:opacity-50"
-                style={{
-                  borderColor: "var(--border)",
-                  color: "var(--foreground)",
-                  background: "var(--card-strong)",
-                }}
-              >
-                Siguiente
-              </button>
-            </div>
+            {totalPages > 1 && (
+              <div className="flex space-x-2">
+                <button
+                  onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}
+                  disabled={currentPage === 1}
+                  className="rounded border px-3 py-1.5 text-sm font-medium disabled:opacity-50 cursor-pointer"
+                  style={{
+                    borderColor: "var(--border)",
+                    color: "var(--foreground)",
+                    background: "var(--card-strong)",
+                  }}
+                >
+                  Anterior
+                </button>
+                <button
+                  onClick={() => setCurrentPage((page) => Math.min(totalPages, page + 1))}
+                  disabled={currentPage === totalPages}
+                  className="rounded border px-3 py-1.5 text-sm font-medium disabled:opacity-50 cursor-pointer"
+                  style={{
+                    borderColor: "var(--border)",
+                    color: "var(--foreground)",
+                    background: "var(--card-strong)",
+                  }}
+                >
+                  Siguiente
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

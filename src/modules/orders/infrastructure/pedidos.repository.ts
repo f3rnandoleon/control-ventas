@@ -20,6 +20,10 @@ export const pedidosRepository = {
       .limit(limit);
   },
 
+  listOrdersPage(filters: OrdersRepositoryFilters) {
+    return listOrdersPage(filters);
+  },
+
   listByCustomer(userId: string) {
     return Pedido.find({ cliente: userId })
       .populate("cliente", "nombreCompleto email")
@@ -80,6 +84,21 @@ export const pedidosRepository = {
   },
 };
 
+export type OrderTabFilter =
+  | "TODOS"
+  | "PENDING_PAYMENT"
+  | "CONFIRMED"
+  | "DELIVERED"
+  | "CANCELLED";
+
+export type OrdersRepositoryFilters = {
+  page: number;
+  limit: number;
+  status?: OrderTabFilter;
+  search?: string;
+  canal?: string;
+};
+
 export type SalesRepositoryFilters = {
   page: number;
   limit: number;
@@ -92,6 +111,73 @@ export type SalesRepositoryFilters = {
 };
 
 const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function buildOrderStatusMatch(status?: OrderTabFilter): Record<string, unknown> {
+  if (status === "PENDING_PAYMENT") return { estadoPedido: "PENDING_PAYMENT" };
+  if (status === "CONFIRMED") {
+    return { estadoPedido: { $in: ["CONFIRMED", "PREPARING", "READY", "IN_TRANSIT"] } };
+  }
+  if (status === "DELIVERED") return { estadoPedido: "DELIVERED" };
+  if (status === "CANCELLED") return { estadoPedido: "CANCELLED" };
+  return {};
+}
+
+async function listOrdersPage(filters: OrdersRepositoryFilters) {
+  const baseMatch: Record<string, unknown> = {};
+
+  if (filters.canal && filters.canal !== "TODOS") {
+    baseMatch.canal = filters.canal;
+  }
+
+  if (filters.search) {
+    const regex = { $regex: escapeRegex(filters.search), $options: "i" };
+    baseMatch.$or = [
+      { numeroPedido: regex },
+      { "snapshotCliente.nombreCompleto": regex },
+      { "snapshotCliente.telefono": regex },
+      { "datosClienteInvitado.nombreCompleto": regex },
+      { "datosClienteInvitado.telefono": regex },
+    ];
+  }
+
+  const fullMatch: Record<string, unknown> = {
+    ...baseMatch,
+    ...buildOrderStatusMatch(filters.status),
+  };
+
+  const [items, total, statusBuckets] = await Promise.all([
+    Pedido.find(fullMatch)
+      .populate("cliente", "nombreCompleto email")
+      .populate("vendedor", "nombreCompleto email")
+      .sort({ createdAt: -1 })
+      .skip((filters.page - 1) * filters.limit)
+      .limit(filters.limit),
+    Pedido.countDocuments(fullMatch),
+    Pedido.aggregate<{ _id: string; count: number }>([
+      { $match: baseMatch },
+      { $group: { _id: "$estadoPedido", count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const counts: Record<OrderTabFilter, number> = {
+    TODOS: 0,
+    PENDING_PAYMENT: 0,
+    CONFIRMED: 0,
+    DELIVERED: 0,
+    CANCELLED: 0,
+  };
+
+  for (const bucket of statusBuckets) {
+    counts.TODOS += bucket.count;
+    if (bucket._id === "PENDING_PAYMENT") counts.PENDING_PAYMENT += bucket.count;
+    else if (["CONFIRMED", "PREPARING", "READY", "IN_TRANSIT"].includes(bucket._id)) {
+      counts.CONFIRMED += bucket.count;
+    } else if (bucket._id === "DELIVERED") counts.DELIVERED += bucket.count;
+    else if (bucket._id === "CANCELLED") counts.CANCELLED += bucket.count;
+  }
+
+  return { items, total, counts };
+}
 
 async function listRecognizedSalesPage(filters: SalesRepositoryFilters) {
   const extraMatch: Record<string, unknown> = {};

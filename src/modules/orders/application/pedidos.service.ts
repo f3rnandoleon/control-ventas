@@ -39,7 +39,10 @@ import {
     consumeStockForSale,
     restoreConsumedStockForOrder,
 } from "@/modules/inventory/application/inventory.service";
-import { pedidosRepository } from "@/modules/orders/infrastructure/pedidos.repository";
+import {
+    pedidosRepository,
+    type OrderTabFilter,
+} from "@/modules/orders/infrastructure/pedidos.repository";
 import { syncFulfillmentForOrder } from "@/modules/fulfillment/application/fulfillment.service";
 import {
     recordAuditEventSafe,
@@ -1715,6 +1718,56 @@ export async function listPedidosForActor(role: string, userId: string) {
     }
 
     throw new AppError("No autorizado", 403);
+}
+
+const VALID_ORDER_TABS: OrderTabFilter[] = [
+    "TODOS",
+    "PENDING_PAYMENT",
+    "CONFIRMED",
+    "DELIVERED",
+    "CANCELLED",
+];
+
+export async function listPedidosPageForActor(
+    role: string,
+    query: {
+        page?: number;
+        limit?: number;
+        status?: string;
+        search?: string;
+        canal?: string;
+    }
+) {
+    await connectDB();
+
+    if (!["ADMIN", "VENDEDOR"].includes(role)) {
+        throw new AppError("No autorizado", 403);
+    }
+
+    const page = Math.max(1, Math.floor(Number(query.page || 1)) || 1);
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit || 15)) || 15));
+    const status: OrderTabFilter = VALID_ORDER_TABS.includes(query.status as OrderTabFilter)
+        ? (query.status as OrderTabFilter)
+        : "TODOS";
+    const search = query.search?.trim() || undefined;
+    const canal = query.canal?.trim() || undefined;
+
+    const result = await pedidosRepository.listOrdersPage({
+        page,
+        limit,
+        status,
+        search,
+        canal,
+    });
+
+    return {
+        items: result.items,
+        page,
+        limit,
+        total: result.total,
+        totalPages: Math.max(1, Math.ceil(result.total / limit)),
+        counts: result.counts,
+    };
 }
 
 export async function listRecognizedSalesForActor(role: string, userId: string) {
