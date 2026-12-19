@@ -196,7 +196,10 @@ export async function createCatalogProduct(
       ...variante,
       stock: 0, // Productos nuevos en catálogo nacen siempre con 0 unidades (mercancía ingresa por Compras)
       stockReservado: 0,
-      precioCosto: Number(variante.precioCosto || data.precioCosto || 0),
+      precioCosto:
+        variante.precioCosto !== undefined && Number(variante.precioCosto) > 0
+          ? Number(variante.precioCosto)
+          : 0,
       codigoBarra: variante.codigoBarra || codigoBarra,
       qrCode: variante.qrCode || qrCode,
     };
@@ -285,12 +288,16 @@ export async function updateCatalogProduct(
       );
       const stockExistente = existentes[0]?.stock !== undefined ? existentes[0].stock : 0;
       const stockReservado = existentes[0]?.stockReservado || 0;
-      const precioCostoExistente =
-        existentes[0]?.precioCosto !== undefined && Number(existentes[0].precioCosto) > 0
+      const esVarianteExistente = existentes.length > 0;
+      const precioCostoExistente = esVarianteExistente
+        ? existentes[0]?.precioCosto !== undefined && Number(existentes[0].precioCosto) > 0
           ? Number(existentes[0].precioCosto)
           : variante.precioCosto !== undefined && Number(variante.precioCosto) > 0
             ? Number(variante.precioCosto)
-            : Number(productoAntes.precioCosto || 0);
+            : 0
+        : variante.precioCosto !== undefined && Number(variante.precioCosto) > 0
+          ? Number(variante.precioCosto)
+          : 0;
 
       const baseVariant = {
         ...variante,

@@ -155,18 +155,7 @@ export const varianteSchema = z.object({
     ),
 
     medidas: medidasPrendaSchema,
-}).refine(
-    (data) => {
-        if (data.precioVenta !== undefined && data.precioCosto !== undefined) {
-            return data.precioVenta >= data.precioCosto;
-        }
-        return true;
-    },
-    {
-        message: "El precio de venta de la variante debe ser mayor o igual al precio de costo",
-        path: ["precioVenta"],
-    }
-);
+});
 
 export interface ProductWebDiscountIssue {
     path: (string | number)[];

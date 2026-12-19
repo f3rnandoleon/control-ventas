@@ -306,19 +306,6 @@ export default function VarianteForm({
       return;
     }
 
-    for (const row of sanitizedRows) {
-      if (
-        row.precioVenta !== undefined &&
-        row.precioCosto !== undefined &&
-        row.precioVenta < row.precioCosto
-      ) {
-        toast.error(
-          `En la talla ${row.talla}, el precio de venta (Bs ${row.precioVenta}) no puede ser menor al costo (Bs ${row.precioCosto})`
-        );
-        return;
-      }
-    }
-
     const draftKeys = sanitizedRows.map((row) =>
       normalizeVariantKey(color, colorSecundario, row.talla)
     );
@@ -526,14 +513,16 @@ export default function VarianteForm({
                         isExistingVariant ? "cursor-not-allowed bg-white/5 text-cyan-300 font-semibold" : ""
                       }`}
                       placeholder={
-                        precioBaseCosto
-                          ? `Cost: Bs ${precioBaseCosto}`
-                          : "P. Costo"
+                        isExistingVariant
+                          ? precioBaseCosto
+                            ? `Cost: Bs ${precioBaseCosto}`
+                            : "P. Costo"
+                          : "Se fija al comprar"
                       }
                       title={
                         isExistingVariant
                           ? "Costo unitario oficial fijado por Compras (Solo lectura)"
-                          : "Costo estimado referencial (deja vacío para usar costo base)"
+                          : "Opcional: puedes dejarlo vacío, el costo real se fijará al registrar la compra"
                       }
                       min={0}
                       step="any"
