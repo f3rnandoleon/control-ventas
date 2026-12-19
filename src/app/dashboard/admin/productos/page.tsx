@@ -10,6 +10,7 @@ import VariantesManager from "@/components/productos/VariantesManager";
 import ProductoFilters, { EMPTY_PRODUCT_FILTERS, type ProductoFilterValues } from "@/components/productos/ProductoFilters";
 import StockSucursalesModal from "@/components/productos/StockSucursalesModal";
 import PreciosPorTallaModal from "@/components/productos/PreciosPorTallaModal";
+import RebajaWebMasivaModal from "@/components/promociones/RebajaWebMasivaModal";
 import CloudinaryImage from "@/components/ui/CloudinaryImage";
 import { getVarianteImagenPrincipal, getVarianteSegundaImagen } from "@/utils/varianteImagen";
 import { getEstadoStock, getStockDisponibleVariante, getStockProducto } from "@/utils/stock";
@@ -33,6 +34,7 @@ export default function AdminProductosPage() {
   const [editing, setEditing] = useState<Producto | null>(null);
   const [stockModalProduct, setStockModalProduct] = useState<Producto | null>(null);
   const [priceModalProduct, setPriceModalProduct] = useState<Producto | null>(null);
+  const [rebajaMasivaOpen, setRebajaMasivaOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [downloadingImageId, setDownloadingImageId] = useState<string | null>(null);
   const [imageProduct, setImageProduct] = useState<Producto | null>(null);
@@ -331,6 +333,7 @@ export default function AdminProductosPage() {
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div><h1 className="text-2xl font-bold">Productos</h1><p className="mt-1 text-sm text-gray-400">{filteredProductos.length} de {productos.length} productos visibles</p></div>
         <div className="flex flex-wrap gap-3">
+          <button className="btn-secondary" disabled={!productos.length} onClick={() => setRebajaMasivaOpen(true)}>🏷️ Rebaja Web Masiva</button>
           <button className="btn-secondary" disabled={!filteredProductos.length} onClick={() => generarReporteStockPDF(filteredProductos)}>Generar reporte</button>
           <button className="btn-secondary" disabled={!productosParaImagenGeneral.length || downloadingImageId === "GENERAL"} onClick={openGeneralImageSelector}>{downloadingImageId === "GENERAL" ? "Generando..." : "Imagen general"}</button>
           <button className="btn-primary" onClick={() => { setEditing(null); setView("PRODUCTO"); setModalOpen(true); }}>+ Nuevo producto</button>
@@ -744,6 +747,14 @@ export default function AdminProductosPage() {
           </div>
         </div>
       )}
+
+      <RebajaWebMasivaModal
+        isOpen={rebajaMasivaOpen}
+        onClose={() => setRebajaMasivaOpen(false)}
+        productos={productos}
+        loadingProductos={loading}
+        onApplied={loadProductos}
+      />
     </div>
   );
 }

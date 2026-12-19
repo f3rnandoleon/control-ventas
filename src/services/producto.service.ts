@@ -57,3 +57,36 @@ export async function deleteProducto(id: string) {
   });
   if (!res.ok) throw new Error("Error al eliminar producto");
 }
+
+export interface BulkRebajaWebPayload {
+  productoIds: string[];
+  accion: "ACTIVAR" | "DESACTIVAR";
+  tipo?: "PORCENTAJE" | "PRECIO_FIJO";
+  valor?: number;
+  fechaInicio?: string | null;
+  fechaFin?: string | null;
+  limpiarOfertasVariante?: boolean;
+}
+
+export interface BulkRebajaWebResponse {
+  accion: "ACTIVAR" | "DESACTIVAR";
+  matchedCount: number;
+  updatedCount: number;
+  message: string;
+}
+
+export async function applyBulkRebajaWebClient(
+  payload: BulkRebajaWebPayload
+): Promise<BulkRebajaWebResponse> {
+  const res = await fetch("/api/admin/productos/rebaja-web-masiva", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(
+      await getApiErrorMessage(res, "Error al aplicar rebaja web masiva")
+    );
+  }
+  return res.json();
+}

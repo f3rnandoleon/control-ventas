@@ -360,3 +360,51 @@ export const updateProductoSchema = z.object({
 export type VarianteInput = z.infer<typeof varianteSchema>;
 export type CreateProductoInput = z.infer<typeof createProductoSchema>;
 export type UpdateProductoInput = z.infer<typeof updateProductoSchema>;
+
+/**
+ * Schema para aplicar o quitar rebaja web ("Antes / Ahora") de forma masiva
+ * a uno o varios productos/modelos seleccionados.
+ */
+export const bulkRebajaWebSchema = z
+    .object({
+        productoIds: z
+            .array(z.string().regex(/^[0-9a-fA-F]{24}$/, "ID de producto inválido"))
+            .min(1, "Seleccione al menos un producto"),
+        accion: z.enum(["ACTIVAR", "DESACTIVAR"]),
+        tipo: z.enum(["PORCENTAJE", "PRECIO_FIJO"]).optional().default("PORCENTAJE"),
+        valor: nonNegativeNumberSchema.optional().default(0),
+        fechaInicio: optionalDateSchema,
+        fechaFin: optionalDateSchema,
+        limpiarOfertasVariante: z.boolean().optional().default(false),
+    })
+    .superRefine((data, ctx) => {
+        if (data.accion === "ACTIVAR") {
+            if (!data.valor || data.valor <= 0) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: "El valor de la rebaja web debe ser mayor a 0",
+                    path: ["valor"],
+                });
+            }
+            if (data.tipo === "PORCENTAJE" && data.valor > 95) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: "El porcentaje de rebaja web no puede superar el 95%",
+                    path: ["valor"],
+                });
+            }
+            if (data.fechaInicio && data.fechaFin) {
+                const inicio = new Date(data.fechaInicio);
+                const fin = new Date(data.fechaFin);
+                if (!Number.isNaN(inicio.getTime()) && !Number.isNaN(fin.getTime()) && fin < inicio) {
+                    ctx.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        message: "La fecha fin debe ser posterior o igual a la fecha inicio",
+                        path: ["fechaFin"],
+                    });
+                }
+            }
+        }
+    });
+
+export type BulkRebajaWebInput = z.infer<typeof bulkRebajaWebSchema>;

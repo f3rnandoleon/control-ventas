@@ -216,6 +216,7 @@ Consulta las prendas activas autorizadas para venta en la tienda web.
 | `color` | `string` | No | Filtro por color primario o secundario | `?color=Azul` |
 | `talla` | `string` | No | Filtro por talla (`S`, `M`, `L`, `XL`, etc.) | `?talla=M` |
 | `soloDisponible` | `boolean` | No | Si es `true`, devuelve prendas con variantes con stock vendible (`> 0`) | `?soloDisponible=true` |
+| `soloOfertas` | `boolean` | No | Si es `true`, devuelve únicamente prendas con rebaja web vigente (`tieneRebaja: true`) | `?soloOfertas=true` |
 | `page` | `number` | No | Número de página actual (default: 1) | `?page=1` |
 | `limit` | `number` | No | Ítems por página (default: 20, máx: 100) | `?limit=12` |
 
@@ -1406,7 +1407,18 @@ Cada variante de producto en `GET /api/public/productos` cuenta con un arreglo d
 
 ### 12.2 Promociones Automáticas Activas (`GET /api/public/promociones`)
 * **Autenticación:** Pública.
-* **Respuesta:** Arreglo de promociones `AUTOMATICA` vigentes para el canal `WEB` (`nombre`, `descripcion`, `tipo`, `valor`, `reglaNxM`, `descuentoMaximo`, `alcance`, `categoriasIncluidas`, `productosIncluidos`, `condiciones`, `acumulable`, `acumulableConRebajasCatalogo`, `fechaInicio`, `fechaFin`).
+* **Respuesta:** Arreglo de promociones `AUTOMATICA` vigentes para el canal `WEB`:
+  * Campos devueltos: `_id`, `nombre`, `descripcion`, `tipo`, `valor`, `reglaNxM`, `descuentoMaximo`, `alcance` (`"PEDIDO" | "PRODUCTOS" | "CATEGORIAS" | "ENVIO"`), `productosIncluidos` (array de `_id` de `Producto`), `productosExcluidos` (array de `_id` de `Producto`), `categoriasIncluidas`, `condiciones`, `prioridad`, `acumulable`, `acumulableConRebajasCatalogo`, `fechaInicio`, `fechaFin`.
+* **Regla de coincidencia por producto en el Storefront (tarjetas de catálogo y ficha `/producto/:id`):**
+  Para decidir si un producto individual debe mostrar el badge de una promoción automática (ej. `2x1`, `3x2`, `2da al 50%`, `20% OFF en carrito`):
+  1. Ignorar promociones de envío (`tipo === "ENVIO_GRATIS"` o `alcance === "ENVIO"`) para badges de producto (mostrarlas como aviso global de envío).
+  2. Si `promo.productosExcluidos?.includes(producto._id)` → **NO aplica**.
+  3. Si `!promo.acumulableConRebajasCatalogo && producto.tieneRebaja` → **NO aplica** (ese producto ya tiene rebaja "Antes / Ahora" y la campaña no se acumula).
+  4. Evaluar según `promo.alcance`:
+     * `"PRODUCTOS"`: aplica **únicamente** si `promo.productosIncluidos?.includes(producto._id)` (ej. *Chompas Navideñas* y todos sus modelos seleccionados).
+     * `"CATEGORIAS"`: aplica si `promo.categoriasIncluidas` contiene `producto.categoria` (comparación insensible a mayúsculas/espacios).
+     * `"PEDIDO"`: aplica a todos los productos no excluidos.
+  > **Importante:** Las campañas con `alcance: "PRODUCTOS"` **no** activan `tieneRebaja` en `/api/productos/publicos` (ese campo es exclusivo de rebajas de catálogo "Antes / Ahora"). El descuento real siempre se calcula en servidor mediante `POST /api/public/promociones/evaluar`, `GET /api/carrito` y `POST /api/pedidos/checkout`.
 
 ### 12.3 Evaluar Preview de Carrito / Invitado (`POST /api/public/promociones/evaluar`)
 * **Autenticación:** Pública (o Bearer `CLIENTE` opcional para validar límites por cliente / primera compra).
@@ -1447,6 +1459,7 @@ Cada variante de producto en `GET /api/public/productos` cuenta con un arreglo d
 * `GET /api/admin/promociones/:id/usos`
 * `GET / POST /api/admin/cupones`
 * `PATCH / DELETE /api/admin/cupones/:id`
+* `POST /api/admin/productos/rebaja-web-masiva` (activa/actualiza o desactiva `rebajaWeb` en lote por `productoIds[]`, validando margen sobre costo y precio oferta < precio lista)
 
 ---
 

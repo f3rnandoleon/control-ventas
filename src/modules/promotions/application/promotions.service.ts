@@ -653,7 +653,7 @@ export async function listPublicActiveWebPromotions() {
     ],
   })
     .select(
-      "nombre descripcion tipo valor reglaNxM descuentoMaximo alcance productosIncluidos categoriasIncluidas condiciones prioridad acumulable acumulableConRebajasCatalogo fechaInicio fechaFin"
+      "nombre descripcion tipo valor reglaNxM descuentoMaximo alcance productosIncluidos productosExcluidos categoriasIncluidas condiciones prioridad acumulable acumulableConRebajasCatalogo fechaInicio fechaFin"
     )
     .sort({ prioridad: 1, createdAt: -1 })
     .lean();

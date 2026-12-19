@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { Producto } from "@/types/producto";
 import type {
   AlcancePromocion,
   EstadoPromocion,
@@ -8,12 +9,15 @@ import type {
   MetodoActivacionPromocion,
   TipoPromocion,
 } from "@/types/promocion";
+import ProductGroupSelector from "./ProductGroupSelector";
 
 interface Props {
   isOpen: boolean;
   onClose: () => void;
   onSave: (payload: Record<string, unknown>) => Promise<void>;
   editing?: IPromocion | null;
+  productos?: Producto[];
+  loadingProductos?: boolean;
 }
 
 function toDateTimeLocal(date?: string | Date | null): string {
@@ -29,6 +33,8 @@ export default function PromocionFormModal({
   onClose,
   onSave,
   editing,
+  productos = [],
+  loadingProductos = false,
 }: Props) {
   const [nombre, setNombre] = useState("");
   const [descripcion, setDescripcion] = useState("");
@@ -42,6 +48,9 @@ export default function PromocionFormModal({
   const [descuentoMaximo, setDescuentoMaximo] = useState<string>("");
   const [alcance, setAlcance] = useState<AlcancePromocion>("PEDIDO");
   const [categoriasText, setCategoriasText] = useState("");
+  const [productosIncluidos, setProductosIncluidos] = useState<string[]>([]);
+  const [productosExcluidos, setProductosExcluidos] = useState<string[]>([]);
+  const [showExclusions, setShowExclusions] = useState(false);
   const [montoMinimoCompra, setMontoMinimoCompra] = useState<number>(0);
   const [cantidadMinimaPrendas, setCantidadMinimaPrendas] = useState<number>(0);
   const [soloPrimeraCompra, setSoloPrimeraCompra] = useState(false);
@@ -55,6 +64,26 @@ export default function PromocionFormModal({
   const [usoMaximoPorCliente, setUsoMaximoPorCliente] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const availableCategorias = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of productos) {
+      const cat = p.categoria?.trim();
+      if (cat && !map.has(cat.toLocaleLowerCase("es"))) {
+        map.set(cat.toLocaleLowerCase("es"), cat);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, "es"));
+  }, [productos]);
+
+  const selectedCategoriasList = useMemo(
+    () =>
+      categoriasText
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean),
+    [categoriasText]
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -73,6 +102,11 @@ export default function PromocionFormModal({
       );
       setAlcance(editing.alcance || "PEDIDO");
       setCategoriasText((editing.categoriasIncluidas || []).join(", "));
+      const incIds = (editing.productosIncluidos || []).map(String);
+      const excIds = (editing.productosExcluidos || []).map(String);
+      setProductosIncluidos(incIds);
+      setProductosExcluidos(excIds);
+      setShowExclusions(excIds.length > 0);
       setMontoMinimoCompra(Number(editing.condiciones?.montoMinimoCompra || 0));
       setCantidadMinimaPrendas(
         Number(editing.condiciones?.cantidadMinimaPrendas || 0)
@@ -103,6 +137,9 @@ export default function PromocionFormModal({
       setDescuentoMaximo("");
       setAlcance("PEDIDO");
       setCategoriasText("");
+      setProductosIncluidos([]);
+      setProductosExcluidos([]);
+      setShowExclusions(false);
       setMontoMinimoCompra(0);
       setCantidadMinimaPrendas(0);
       setSoloPrimeraCompra(false);
@@ -118,19 +155,41 @@ export default function PromocionFormModal({
 
   if (!isOpen) return null;
 
+  const toggleCategoriaChip = (cat: string) => {
+    const norm = cat.toLocaleLowerCase("es");
+    const exists = selectedCategoriasList.some(
+      (c) => c.toLocaleLowerCase("es") === norm
+    );
+    const next = exists
+      ? selectedCategoriasList.filter((c) => c.toLocaleLowerCase("es") !== norm)
+      : [...selectedCategoriasList, cat];
+    setCategoriasText(next.join(", "));
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    const effectiveAlcance: AlcancePromocion =
+      tipo === "ENVIO_GRATIS" ? "ENVIO" : alcance;
+
+    if (effectiveAlcance === "PRODUCTOS" && productosIncluidos.length === 0) {
+      setError(
+        "Selecciona al menos un producto o modelo para el alcance Por productos."
+      );
+      return;
+    }
+
+    const categoriasIncluidas =
+      effectiveAlcance === "CATEGORIAS" ? selectedCategoriasList : [];
+
+    if (effectiveAlcance === "CATEGORIAS" && categoriasIncluidas.length === 0) {
+      setError("Selecciona o escribe al menos una categoría.");
+      return;
+    }
+
     setSaving(true);
     try {
-      const categoriasIncluidas =
-        alcance === "CATEGORIAS"
-          ? categoriasText
-              .split(",")
-              .map((c) => c.trim())
-              .filter(Boolean)
-          : [];
-
       const payload: Record<string, unknown> = {
         nombre: nombre.trim(),
         descripcion: descripcion.trim(),
@@ -142,13 +201,13 @@ export default function PromocionFormModal({
         valor: tipo === "NXM" || tipo === "ENVIO_GRATIS" ? 0 : Number(valor || 0),
         reglaNxM: tipo === "NXM" ? { lleva: Number(lleva), paga: Number(paga) } : null,
         descuentoMaximo: descuentoMaximo ? Number(descuentoMaximo) : null,
-        alcance: tipo === "ENVIO_GRATIS" ? "ENVIO" : alcance,
-        ...(editing?.productosIncluidos
-          ? { productosIncluidos: editing.productosIncluidos }
-          : {}),
-        ...(editing?.productosExcluidos
-          ? { productosExcluidos: editing.productosExcluidos }
-          : {}),
+        alcance: effectiveAlcance,
+        productosIncluidos:
+          effectiveAlcance === "PRODUCTOS" ? productosIncluidos : [],
+        productosExcluidos:
+          effectiveAlcance === "PEDIDO" || effectiveAlcance === "CATEGORIAS"
+            ? productosExcluidos
+            : [],
         categoriasIncluidas,
         condiciones: {
           montoMinimoCompra: Number(montoMinimoCompra || 0),
@@ -174,7 +233,7 @@ export default function PromocionFormModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-white/10 dark:bg-slate-900">
+      <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-white/10 dark:bg-slate-900">
         <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-white/10">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">
@@ -208,7 +267,7 @@ export default function PromocionFormModal({
                 required
                 value={nombre}
                 onChange={(e) => setNombre(e.target.value)}
-                placeholder="Ej: 15% OFF Invierno Web / 3x2 en Chompas"
+                placeholder="Ej: Promo Chompas Navideñas 20% OFF / 2x1 Navideño"
                 className="input w-full"
               />
             </div>
@@ -327,12 +386,8 @@ export default function PromocionFormModal({
                   className="input w-full"
                 >
                   <option value="PEDIDO">Todo el pedido</option>
+                  <option value="PRODUCTOS">Por productos / modelos específicos</option>
                   <option value="CATEGORIAS">Por categorías</option>
-                  {editing?.alcance === "PRODUCTOS" && (
-                    <option value="PRODUCTOS">
-                      Por productos ({editing.productosIncluidos?.length || 0})
-                    </option>
-                  )}
                 </select>
               </div>
             )}
@@ -353,10 +408,34 @@ export default function PromocionFormModal({
             )}
 
             {alcance === "CATEGORIAS" && tipo !== "ENVIO_GRATIS" && (
-              <div className="sm:col-span-2">
+              <div className="sm:col-span-2 space-y-2">
                 <label className="label text-xs">
-                  Categorías incluidas (separadas por coma)
+                  Categorías incluidas (haz clic o escribe separadas por coma)
                 </label>
+                {availableCategorias.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableCategorias.map((cat) => {
+                      const active = selectedCategoriasList.some(
+                        (c) => c.toLocaleLowerCase("es") === cat.toLocaleLowerCase("es")
+                      );
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => toggleCategoriaChip(cat)}
+                          className={`rounded-full px-3 py-1 text-xs font-semibold border transition ${
+                            active
+                              ? "border-sky-600 bg-sky-600 text-white"
+                              : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-white/15 dark:bg-slate-800 dark:text-slate-200"
+                          }`}
+                        >
+                          {active ? "✓ " : "+ "}
+                          {cat}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 <input
                   type="text"
                   required
@@ -367,6 +446,51 @@ export default function PromocionFormModal({
                 />
               </div>
             )}
+
+            {alcance === "PRODUCTOS" && tipo !== "ENVIO_GRATIS" && (
+              <div className="sm:col-span-2">
+                <ProductGroupSelector
+                  productos={productos}
+                  selectedIds={productosIncluidos}
+                  onChange={setProductosIncluidos}
+                  loading={loadingProductos}
+                  accent="sky"
+                  title="Productos y modelos incluidos en la promoción"
+                  helperText="Marca un producto (ej. Chompas Navideñas) para incluir todos sus modelos con un clic, o despliega 'Modelos' para elegir o quitar modelos individuales."
+                />
+              </div>
+            )}
+
+            {(alcance === "PEDIDO" || alcance === "CATEGORIAS") &&
+              tipo !== "ENVIO_GRATIS" && (
+                <div className="sm:col-span-2 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowExclusions((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+                  >
+                    <span>{showExclusions ? "▾" : "▸"}</span>
+                    <span>
+                      Excluir productos o modelos específicos (opcional)
+                      {productosExcluidos.length > 0
+                        ? ` — ${productosExcluidos.length} excluidos`
+                        : ""}
+                    </span>
+                  </button>
+                  {showExclusions && (
+                    <ProductGroupSelector
+                      productos={productos}
+                      selectedIds={productosExcluidos}
+                      onChange={setProductosExcluidos}
+                      loading={loadingProductos}
+                      accent="rose"
+                      maxHeightClass="max-h-52"
+                      title="Productos / modelos excluidos"
+                      helperText="Los modelos marcados aquí NO recibirán el descuento de esta campaña."
+                    />
+                  )}
+                </div>
+              )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-slate-200 p-3 dark:border-white/10">

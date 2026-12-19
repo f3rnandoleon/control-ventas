@@ -34,7 +34,10 @@ import {
   resolveMedidasForTalla,
   sanitizeMedidasPorTalla,
 } from "@/utils/medidas";
-import { getProductWebDiscountIssues } from "@/schemas/producto.schema";
+import {
+  getProductWebDiscountIssues,
+  type BulkRebajaWebInput,
+} from "@/schemas/producto.schema";
 
 type ProductoPayload = Partial<Producto> & {
   variantes?: Variante[];
@@ -949,4 +952,114 @@ export async function getPublicRelatedProducts(productId: string) {
   }
 
   return related;
+}
+
+export async function applyBulkWebDiscount(input: BulkRebajaWebInput) {
+  await connectDB();
+
+  const uniqueIds = Array.from(new Set(input.productoIds));
+  const objectIds = uniqueIds.map((id) => new mongoose.Types.ObjectId(id));
+
+  type LeanBulkProducto = {
+    _id: mongoose.Types.ObjectId;
+    nombre: string;
+    modelo: string;
+    sku: string;
+    precioVenta: number;
+    precioCosto?: number;
+  };
+
+  const productos = (await ProductoModel.find({ _id: { $in: objectIds } })
+    .select("_id nombre modelo sku precioVenta precioCosto")
+    .lean()) as unknown as LeanBulkProducto[];
+
+  if (productos.length === 0) {
+    throw new AppError("No se encontraron los productos seleccionados", 404);
+  }
+
+  const foundIds = productos.map((p) => p._id);
+
+  if (input.accion === "ACTIVAR") {
+    const rebajaWebPayload = {
+      activa: true,
+      tipo: input.tipo,
+      valor: Number(input.valor || 0),
+      fechaInicio: input.fechaInicio ? new Date(input.fechaInicio) : null,
+      fechaFin: input.fechaFin ? new Date(input.fechaFin) : null,
+    };
+
+    const invalidEntries: string[] = [];
+    for (const prod of productos) {
+      const issues = getProductWebDiscountIssues({
+        precioVenta: prod.precioVenta,
+        precioCosto: prod.precioCosto,
+        rebajaWeb: rebajaWebPayload,
+      });
+      if (issues.length > 0) {
+        invalidEntries.push(
+          `${prod.nombre} (${prod.modelo}): ${issues[0].message}`
+        );
+      }
+    }
+
+    if (invalidEntries.length > 0) {
+      const preview = invalidEntries.slice(0, 4).join(" | ");
+      const remaining =
+        invalidEntries.length > 4
+          ? ` (+${invalidEntries.length - 4} productos más)`
+          : "";
+      throw new AppError(
+        `No se pudo aplicar la rebaja a algunos productos: ${preview}${remaining}`,
+        400
+      );
+    }
+
+    const updateSet: Record<string, unknown> = {
+      rebajaWeb: rebajaWebPayload,
+    };
+    if (input.limpiarOfertasVariante) {
+      updateSet["variantes.$[].precioOfertaWeb"] = null;
+    }
+
+    const result = await ProductoModel.updateMany(
+      { _id: { $in: foundIds } },
+      { $set: updateSet }
+    );
+
+    return {
+      accion: input.accion,
+      matchedCount: foundIds.length,
+      updatedCount: result.modifiedCount,
+      message: `Rebaja web aplicada a ${foundIds.length} ${
+        foundIds.length === 1 ? "producto" : "productos"
+      }`,
+    };
+  }
+
+  const disableSet: Record<string, unknown> = {
+    rebajaWeb: {
+      activa: false,
+      tipo: "PORCENTAJE",
+      valor: 0,
+      fechaInicio: null,
+      fechaFin: null,
+    },
+  };
+  if (input.limpiarOfertasVariante) {
+    disableSet["variantes.$[].precioOfertaWeb"] = null;
+  }
+
+  const result = await ProductoModel.updateMany(
+    { _id: { $in: foundIds } },
+    { $set: disableSet }
+  );
+
+  return {
+    accion: input.accion,
+    matchedCount: foundIds.length,
+    updatedCount: result.modifiedCount,
+    message: `Rebaja web desactivada en ${foundIds.length} ${
+      foundIds.length === 1 ? "producto" : "productos"
+    }`,
+  };
 }
