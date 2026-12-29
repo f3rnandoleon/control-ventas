@@ -44,9 +44,14 @@ export interface GenerateVariantPhotosPayload {
   modelOverrides?: Partial<Record<TipoModeloBase, string>>;
 }
 
+export interface GenerateVariantPhotosResult {
+  photos: GeneratedCatalogPhoto[];
+  warnings: string[];
+}
+
 export async function generateVariantPhotos(
   payload: GenerateVariantPhotosPayload
-): Promise<GeneratedCatalogPhoto[]> {
+): Promise<GenerateVariantPhotosResult> {
   const response = await fetch("/api/ai/generate-variant-photos", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -58,7 +63,10 @@ export async function generateVariantPhotos(
     throw new Error(data?.message || "Error al generar fotos con IA");
   }
 
-  return data.photos as GeneratedCatalogPhoto[];
+  return {
+    photos: (data.photos || []) as GeneratedCatalogPhoto[],
+    warnings: Array.isArray(data.warnings) ? (data.warnings as string[]) : [],
+  };
 }
 
 export async function getModelosBase(): Promise<IModeloBase[]> {

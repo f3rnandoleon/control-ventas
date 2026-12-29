@@ -149,7 +149,7 @@ export default function VarianteForm({
 
     try {
       setDetectingColorsDirectly(true);
-      toast.loading("Analizando prenda con Gemini AI...", { id: "detect-colors-direct" });
+      toast.loading("Analizando prenda con OpenRouter IA...", { id: "detect-colors-direct" });
       const res = await detectVariantColors(firstImage);
       setSharedForm((prev) => ({
         ...prev,
@@ -381,8 +381,8 @@ export default function VarianteForm({
             <span>✨</span>
             <span>
               {detectingColorsDirectly
-                ? "Detectando con Gemini..."
-                : "Detectar colores con Gemini IA"}
+                ? "Detectando con IA..."
+                : "Detectar colores con IA"}
             </span>
           </button>
         )}
@@ -620,7 +620,7 @@ export default function VarianteForm({
                 <p className="text-xs font-bold text-white flex items-center gap-2">
                   <span>Estudio Fotográfico & Catálogo con IA</span>
                   <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-cyan-500 text-black">
-                    VTON + GEMINI
+                    OPENROUTER IA
                   </span>
                 </p>
                 <p className="text-[11px] text-gray-300">

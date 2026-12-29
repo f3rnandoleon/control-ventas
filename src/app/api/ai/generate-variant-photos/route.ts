@@ -50,20 +50,22 @@ export async function POST(request: Request) {
       }
     }
 
-    const generatedPhotos = await generateVariantCatalogPipeline(
-      {
-        garmentImageUrl,
-        templateId,
-        variantIndex: typeof variantIndex === "number" ? variantIndex : 0,
-        customPoses,
-        modelOverrides,
-      },
-      activeModelsMap
-    );
+    const { photos: generatedPhotos, warnings } =
+      await generateVariantCatalogPipeline(
+        {
+          garmentImageUrl,
+          templateId,
+          variantIndex: typeof variantIndex === "number" ? variantIndex : 0,
+          customPoses,
+          modelOverrides,
+        },
+        activeModelsMap
+      );
 
     return NextResponse.json({
       photos: generatedPhotos,
       count: generatedPhotos.length,
+      warnings,
     });
   } catch (error) {
     return handleRouteError(error, {

@@ -56,6 +56,7 @@ export default function AIGeneratorModal({
   // Estados de generación de fotos
   const [generatingPhotos, setGeneratingPhotos] = useState(false);
   const [generatedPhotos, setGeneratedPhotos] = useState<GeneratedCatalogPhoto[]>([]);
+  const [generationWarnings, setGenerationWarnings] = useState<string[]>([]);
   const [selectedPhotos, setSelectedPhotos] = useState<Set<string>>(new Set());
 
   // Modal de biblioteca de modelos
@@ -81,7 +82,7 @@ export default function AIGeneratorModal({
 
     try {
       setDetectingColors(true);
-      toast.loading("Analizando prenda con Gemini AI...", { id: "detect-color" });
+      toast.loading("Analizando prenda con OpenRouter IA...", { id: "detect-color" });
 
       const res = await detectVariantColors(garmentImageUrl);
 
@@ -123,11 +124,12 @@ export default function AIGeneratorModal({
 
     try {
       setGeneratingPhotos(true);
-      toast.loading("Generando catálogo con IA y Cloudinary...", {
+      setGenerationWarnings([]);
+      toast.loading("Generando catálogo con OpenRouter IA y Cloudinary...", {
         id: "generate-photos",
       });
 
-      const photos = await generateVariantPhotos({
+      const { photos, warnings } = await generateVariantPhotos({
         garmentImageUrl,
         templateId: selectedTemplate,
         variantIndex: currentVariantIndex,
@@ -135,11 +137,19 @@ export default function AIGeneratorModal({
       });
 
       setGeneratedPhotos(photos);
+      setGenerationWarnings(warnings);
       setSelectedPhotos(new Set(photos.map((p) => p.url)));
 
-      toast.success(`¡${photos.length} fotos generadas exitosamente!`, {
-        id: "generate-photos",
-      });
+      if (warnings.length > 0) {
+        toast.warning(
+          `Se generaron ${photos.length} fotos (con avisos de respaldo). Revisa el detalle en pantalla.`,
+          { id: "generate-photos" }
+        );
+      } else {
+        toast.success(`¡${photos.length} fotos generadas con OpenRouter IA!`, {
+          id: "generate-photos",
+        });
+      }
     } catch (error) {
       toast.error(
         error instanceof Error
@@ -193,7 +203,7 @@ export default function AIGeneratorModal({
                 <h2 className="text-lg font-bold text-white flex items-center gap-2">
                   <span>Estudio Fotográfico IA & Detección de Color</span>
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-gradient-to-r from-cyan-500 to-blue-500 text-black">
-                    Gemini + VTON
+                    OpenRouter IA
                   </span>
                 </h2>
                 <p className="text-xs text-gray-400">
@@ -242,7 +252,7 @@ export default function AIGeneratorModal({
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-white">
-                      Detección de Color con Gemini:
+                      Detección de Color con OpenRouter IA:
                     </span>
                     {detectedColors && (
                       <div className="flex items-center gap-2">
@@ -260,7 +270,7 @@ export default function AIGeneratorModal({
                     )}
                   </div>
                   <p className="text-[11px] text-gray-400">
-                    Gemini analiza la prenda y selecciona automáticamente entre las 91 opciones oficiales del sistema.
+                    La IA analiza la prenda y selecciona automáticamente entre las 91 opciones oficiales del sistema.
                   </p>
                 </div>
 
@@ -434,6 +444,21 @@ export default function AIGeneratorModal({
               </button>
             </div>
 
+            {/* Avisos del motor de generación (ej. saldo 402 o fallback) */}
+            {generationWarnings.length > 0 && (
+              <div className="rounded-2xl border border-amber-500/40 bg-amber-950/30 p-4 text-xs text-amber-200 space-y-1.5">
+                <p className="font-bold text-amber-300 flex items-center gap-1.5">
+                  <span>⚠️</span>
+                  <span>Avisos de generación con OpenRouter IA</span>
+                </p>
+                <ul className="list-disc pl-5 space-y-1 text-amber-100/90">
+                  {generationWarnings.map((warning, index) => (
+                    <li key={index}>{warning}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
             {/* Galería de Resultados Generados */}
             {generatedPhotos.length > 0 && (
               <div className="space-y-4 pt-4 border-t border-white/10 animate-in fade-in duration-300">
@@ -492,7 +517,20 @@ export default function AIGeneratorModal({
                         </div>
 
                         <div className="p-2 bg-white/5 flex items-center justify-between text-[11px]">
-                          <span className="text-gray-400">{photo.generadoPor}</span>
+                          <span
+                            className={
+                              photo.generadoPor === "OPENROUTER_AI"
+                                ? "text-emerald-300 font-semibold"
+                                : "text-gray-400"
+                            }
+                            title={photo.modeloUsado || photo.generadoPor}
+                          >
+                            {photo.generadoPor === "OPENROUTER_AI"
+                              ? "✨ OpenRouter IA"
+                              : photo.generadoPor === "MACRO_ZOOM"
+                                ? "🔍 Macro HD"
+                                : "🖼️ Respaldo"}
+                          </span>
                           <span className="text-cyan-300 font-medium">Foto #{idx + 1}</span>
                         </div>
                       </div>

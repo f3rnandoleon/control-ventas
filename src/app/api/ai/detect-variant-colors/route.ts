@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireAdminApiAuth } from "@/libs/requireApiAuth";
-import { detectColorsWithGemini } from "@/services/gemini-color.service";
+import { detectColorsWithOpenRouter } from "@/services/openrouter-color.service";
 import { handleRouteError } from "@/shared/http/handleRouteError";
 
 export const runtime = "nodejs";
@@ -43,7 +43,7 @@ export async function POST(request: Request) {
       imageInput = base64 || imageUrl;
     }
 
-    const result = await detectColorsWithGemini(imageInput, mimeType);
+    const result = await detectColorsWithOpenRouter(imageInput, mimeType);
 
     return NextResponse.json(result);
   } catch (error) {
