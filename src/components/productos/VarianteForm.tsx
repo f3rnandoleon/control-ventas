@@ -13,7 +13,7 @@ import {
   getVariantSelectOptions,
 } from "@/constants/variant-options";
 import ColorSwatch from "@/components/ui/ColorSwatch";
-import AIGeneratorModal from "@/components/productos/AIGeneratorModal";
+import Collage2x2Modal from "@/components/productos/Collage2x2Modal";
 import { detectVariantColors } from "@/services/ai-catalog.service";
 
 type VarianteTallaForm = {
@@ -134,42 +134,81 @@ export default function VarianteForm({
     return [createEmptySizeRow()];
   });
   const [uploadingImage, setUploadingImage] = useState(false);
-  const [isAIModalOpen, setIsAIModalOpen] = useState(false);
-  const [detectingColorsDirectly, setDetectingColorsDirectly] = useState(false);
+  const [isCollageModalOpen, setIsCollageModalOpen] = useState(false);
+  const [analyzingWithAI, setAnalyzingWithAI] = useState(false);
+  const [pendingDescription, setPendingDescription] = useState<string | null>(null);
   const isEdit = editingVariantes.length > 0;
   const colorOptions = getColorOptions(sharedForm.color);
   const secondaryColorOptions = getColorOptions(sharedForm.colorSecundario);
 
-  const handleDirectDetectColors = async () => {
-    const firstImage = sharedForm.imagenes?.[0];
-    if (!firstImage) {
-      toast.error("Sube primero una imagen de la prenda para detectar sus colores");
-      return;
-    }
-
+  const runAIAnalysis = async (imageUrl: string) => {
     try {
-      setDetectingColorsDirectly(true);
-      toast.loading("Analizando prenda con OpenRouter IA...", { id: "detect-colors-direct" });
-      const res = await detectVariantColors(firstImage);
-      setSharedForm((prev) => ({
-        ...prev,
-        color: res.colorPrincipal,
-        colorSecundario: res.colorSecundario || "",
-      }));
+      setAnalyzingWithAI(true);
+      setPendingDescription(null);
+      toast.loading("Analizando colores y redactando descripción SEO con IA...", {
+        id: "analyze-variant-ai",
+      });
+      const res = await detectVariantColors(imageUrl);
+
+      let autoFilledDescription = false;
+      setSharedForm((prev) => {
+        const hasManualDescription = Boolean(prev.descripcion.trim());
+        const nextDescription =
+          res.descripcion && !hasManualDescription
+            ? res.descripcion
+            : prev.descripcion;
+        autoFilledDescription = Boolean(res.descripcion && !hasManualDescription);
+        return {
+          ...prev,
+          color: res.colorPrincipal,
+          colorSecundario: res.colorSecundario || "",
+          descripcion: nextDescription,
+        };
+      });
+
+      if (res.descripcion && !autoFilledDescription) {
+        setPendingDescription(res.descripcion);
+      }
+
       toast.success(
-        `Color detectado: ${res.colorPrincipal}${
-          res.colorSecundario ? ` | Secundario: ${res.colorSecundario}` : ""
+        `IA lista: ${res.colorPrincipal}${
+          res.colorSecundario ? ` / ${res.colorSecundario}` : ""
+        }${
+          autoFilledDescription
+            ? " + descripción SEO"
+            : res.descripcion
+              ? " (revisa si deseas reemplazar la descripción)"
+              : ""
         }`,
-        { id: "detect-colors-direct" }
+        { id: "analyze-variant-ai" }
       );
     } catch (error) {
       toast.error(
-        error instanceof Error ? error.message : "Error al detectar colores con IA",
-        { id: "detect-colors-direct" }
+        error instanceof Error ? error.message : "Error al analizar la prenda con IA",
+        { id: "analyze-variant-ai" }
       );
     } finally {
-      setDetectingColorsDirectly(false);
+      setAnalyzingWithAI(false);
     }
+  };
+
+  const handleDirectAnalyzeWithAI = async () => {
+    const firstImage = sharedForm.imagenes?.[0];
+    if (!firstImage) {
+      toast.error("Sube primero una imagen de la prenda para analizarla con IA");
+      return;
+    }
+    await runAIAnalysis(firstImage);
+  };
+
+  const setAsCoverImage = (imageUrl: string) => {
+    setSharedForm((prev) => ({
+      ...prev,
+      imagenes: [
+        imageUrl,
+        ...(prev.imagenes ?? []).filter((image) => image !== imageUrl),
+      ],
+    }));
   };
 
   const handleImageUpload = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -367,22 +406,22 @@ export default function VarianteForm({
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <label className="text-xs font-semibold text-gray-300">
           Colores de la Variante
         </label>
         {(sharedForm.imagenes?.length ?? 0) > 0 && (
           <button
             type="button"
-            onClick={handleDirectDetectColors}
-            disabled={detectingColorsDirectly}
-            className="text-xs font-semibold text-cyan-400 hover:text-cyan-300 flex items-center gap-1.5 transition-colors cursor-pointer"
+            onClick={handleDirectAnalyzeWithAI}
+            disabled={analyzingWithAI}
+            className="text-xs font-semibold text-cyan-400 hover:text-cyan-300 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
           >
             <span>✨</span>
             <span>
-              {detectingColorsDirectly
-                ? "Detectando con IA..."
-                : "Detectar colores con IA"}
+              {analyzingWithAI
+                ? "Analizando con IA..."
+                : "Autocompletar color y descripción SEO"}
             </span>
           </button>
         )}
@@ -576,28 +615,74 @@ export default function VarianteForm({
         </div>
       </div>
 
-      <textarea
-        className="input w-full min-h-[80px]"
-        placeholder="Descripcion de la variante (opcional)"
-        value={sharedForm.descripcion}
-        onChange={(e) =>
-          setSharedForm((prev) => ({ ...prev, descripcion: e.target.value }))
-        }
-      />
-
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <label className="label mb-0">Imágenes de la variante</label>
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <label className="label mb-0">Descripción web / SEO de la variante</label>
           {(sharedForm.imagenes?.length ?? 0) > 0 && (
             <button
               type="button"
-              onClick={() => setIsAIModalOpen(true)}
-              className="text-xs font-bold text-cyan-400 hover:text-cyan-300 flex items-center gap-1.5 transition-colors cursor-pointer"
+              onClick={handleDirectAnalyzeWithAI}
+              disabled={analyzingWithAI}
+              className="text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 cursor-pointer disabled:opacity-50"
             >
-              <span>✨</span>
-              <span>Abrir Estudio Fotográfico IA</span>
+              {analyzingWithAI ? "⏳ Generando..." : "✨ Redactar con IA"}
             </button>
           )}
+        </div>
+        <textarea
+          className="input w-full min-h-[130px]"
+          placeholder="Descripción de la variante para web y SEO (opcional). Puedes autocompletarla con IA desde una foto."
+          value={sharedForm.descripcion}
+          onChange={(e) =>
+            setSharedForm((prev) => ({ ...prev, descripcion: e.target.value }))
+          }
+        />
+
+        {pendingDescription && (
+          <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/25 p-3 space-y-2 text-xs">
+            <p className="font-semibold text-cyan-300">
+              Nueva descripción SEO sugerida por IA (no se sobrescribió la actual):
+            </p>
+            <p className="text-gray-200 whitespace-pre-line">{pendingDescription}</p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="btn-primary text-[11px] px-3 py-1.5"
+                onClick={() => {
+                  setSharedForm((prev) => ({
+                    ...prev,
+                    descripcion: pendingDescription,
+                  }));
+                  setPendingDescription(null);
+                  toast.success("Descripción SEO actualizada");
+                }}
+              >
+                Reemplazar descripción
+              </button>
+              <button
+                type="button"
+                className="btn-secondary text-[11px] px-3 py-1.5"
+                onClick={() => setPendingDescription(null)}
+              >
+                Conservar la actual
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="label mb-0">Imágenes de la variante</label>
+          <button
+            type="button"
+            onClick={() => setIsCollageModalOpen(true)}
+            disabled={uploadingImage}
+            className="text-xs font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <span>✂️</span>
+            <span>Subir collage 2×2 (dividir en 4)</span>
+          </button>
         </div>
 
         <input
@@ -612,31 +697,30 @@ export default function VarianteForm({
           <p className="text-sm text-gray-400">Subiendo imagenes a Cloudinary...</p>
         )}
 
-        {(sharedForm.imagenes?.length ?? 0) > 0 && (
-          <div className="rounded-2xl border border-cyan-500/30 bg-gradient-to-r from-cyan-950/40 via-blue-950/20 to-black/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <span className="text-2xl">🤖</span>
-              <div>
-                <p className="text-xs font-bold text-white flex items-center gap-2">
-                  <span>Estudio Fotográfico & Catálogo con IA</span>
-                  <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-cyan-500 text-black">
-                    OPENROUTER IA
-                  </span>
-                </p>
-                <p className="text-[11px] text-gray-300">
-                  Genera fotos comerciales (Varón, Mujer, Colgador, Close-up, Tradicional de Pollera) listas para la web y Cloudinary.
-                </p>
-              </div>
+        <div className="rounded-2xl border border-emerald-500/25 bg-gradient-to-r from-emerald-950/30 via-cyan-950/20 to-black/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className="text-2xl">✂️</span>
+            <div>
+              <p className="text-xs font-bold text-white flex flex-wrap items-center gap-2">
+                <span>Carga rápida desde Collage 2×2 (3:4)</span>
+                <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-emerald-500 text-black">
+                  $0 TOKENS
+                </span>
+              </p>
+              <p className="text-[11px] text-gray-300">
+                Divide automáticamente una imagen 2×2 en 4 fotos 3:4 y opcionalmente autocompleta color primario, secundario y descripción SEO con OpenRouter.
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setIsAIModalOpen(true)}
-              className="btn-primary text-xs px-4 py-2 font-bold flex items-center justify-center gap-2 shrink-0 shadow-lg shadow-cyan-500/20"
-            >
-              <span>✨ Generar Fotos con IA</span>
-            </button>
           </div>
-        )}
+          <button
+            type="button"
+            onClick={() => setIsCollageModalOpen(true)}
+            disabled={uploadingImage}
+            className="btn-primary text-xs px-4 py-2 font-bold flex items-center justify-center gap-2 shrink-0"
+          >
+            <span>✂️ Dividir collage 2×2</span>
+          </button>
+        </div>
       </div>
 
       {(sharedForm.imagenes?.length ?? 0) > 0 && (
@@ -645,22 +729,44 @@ export default function VarianteForm({
             {sharedForm.imagenes?.map((imageUrl, index) => (
               <div
                 key={`${imageUrl}-${index}`}
-                className="rounded-xl border border-white/10 bg-white/5 p-2"
+                className={`rounded-xl border p-2 ${
+                  index === 0
+                    ? "border-cyan-400/60 bg-cyan-950/15"
+                    : "border-white/10 bg-white/5"
+                }`}
               >
-                <CloudinaryImage
-                  src={imageUrl}
-                  alt={`Preview variante ${index + 1}`}
-                  width={192}
-                  height={96}
-                  className="h-24 w-full rounded object-cover border border-white/10"
-                />
-                <button
-                  type="button"
-                  className="btn-danger mt-2 w-full"
-                  onClick={() => removeImage(imageUrl)}
-                >
-                  Quitar
-                </button>
+                <div className="relative">
+                  <CloudinaryImage
+                    src={imageUrl}
+                    alt={`Preview variante ${index + 1}`}
+                    width={192}
+                    height={128}
+                    className="h-28 w-full rounded object-cover border border-white/10"
+                  />
+                  {index === 0 && (
+                    <span className="absolute top-1.5 left-1.5 rounded-full bg-cyan-400 px-2 py-0.5 text-[10px] font-bold text-black shadow">
+                      ★ Portada
+                    </span>
+                  )}
+                </div>
+                <div className="mt-2 flex gap-1.5">
+                  {index !== 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary flex-1 text-[11px] py-1.5"
+                      onClick={() => setAsCoverImage(imageUrl)}
+                    >
+                      ★ Portada
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-danger flex-1 text-[11px] py-1.5"
+                    onClick={() => removeImage(imageUrl)}
+                  >
+                    Quitar
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -718,24 +824,18 @@ export default function VarianteForm({
         </button>
       </div>
 
-      <AIGeneratorModal
-        isOpen={isAIModalOpen}
-        onClose={() => setIsAIModalOpen(false)}
-        garmentImageUrl={sharedForm.imagenes?.[0] || ""}
-        variantIndex={existingVariantes.length}
-        onApplyColors={(color, sec) =>
+      <Collage2x2Modal
+        isOpen={isCollageModalOpen}
+        onClose={() => setIsCollageModalOpen(false)}
+        onUploaded={(newUrls, shouldAnalyze) => {
           setSharedForm((prev) => ({
             ...prev,
-            color,
-            colorSecundario: sec || "",
-          }))
-        }
-        onAddImages={(newUrls) =>
-          setSharedForm((prev) => ({
-            ...prev,
-            imagenes: [...new Set([...(prev.imagenes || []), ...newUrls])],
-          }))
-        }
+            imagenes: [...new Set([...newUrls, ...(prev.imagenes || [])])],
+          }));
+          if (shouldAnalyze && newUrls[0]) {
+            void runAIAnalysis(newUrls[0]);
+          }
+        }}
       />
     </div>
   );

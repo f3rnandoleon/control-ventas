@@ -1,10 +1,9 @@
-import { TipoModeloBase, IModeloBase } from "@/models/modeloBase";
-import { PlantillaGeneracionId } from "@/constants/modelos-base";
-import { GeneratedCatalogPhoto } from "@/services/ai-vton.service";
+import { IModeloBase } from "@/models/modeloBase";
 
 export interface DetectColorsResponse {
   colorPrincipal: string;
   colorSecundario?: string;
+  descripcion?: string;
   confianza?: string;
 }
 
@@ -30,43 +29,10 @@ export async function detectVariantColors(
 
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(data?.message || "Error al detectar colores con IA");
+    throw new Error(data?.message || "Error al analizar la prenda con IA");
   }
 
   return data as DetectColorsResponse;
-}
-
-export interface GenerateVariantPhotosPayload {
-  garmentImageUrl: string;
-  templateId: PlantillaGeneracionId;
-  variantIndex?: number;
-  customPoses?: TipoModeloBase[];
-  modelOverrides?: Partial<Record<TipoModeloBase, string>>;
-}
-
-export interface GenerateVariantPhotosResult {
-  photos: GeneratedCatalogPhoto[];
-  warnings: string[];
-}
-
-export async function generateVariantPhotos(
-  payload: GenerateVariantPhotosPayload
-): Promise<GenerateVariantPhotosResult> {
-  const response = await fetch("/api/ai/generate-variant-photos", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.message || "Error al generar fotos con IA");
-  }
-
-  return {
-    photos: (data.photos || []) as GeneratedCatalogPhoto[],
-    warnings: Array.isArray(data.warnings) ? (data.warnings as string[]) : [],
-  };
 }
 
 export async function getModelosBase(): Promise<IModeloBase[]> {
@@ -138,4 +104,3 @@ export async function uploadModeloBaseImage(file: File): Promise<string> {
 
   return data.url as string;
 }
-

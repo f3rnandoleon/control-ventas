@@ -3,6 +3,7 @@ import { COLOR_OPTIONS } from "@/constants/variant-options";
 export interface DetectedColors {
   colorPrincipal: string;
   colorSecundario?: string;
+  descripcion?: string;
   confianza?: string;
 }
 
@@ -63,13 +64,14 @@ function getOpenRouterHeaders(apiKey: string): Record<string, string> {
     Authorization: `Bearer ${apiKey}`,
     "Content-Type": "application/json",
     "HTTP-Referer": referer,
-    "X-Title": "Control Ventas Color AI",
+    "X-Title": "Control Ventas Variant AI",
   };
 }
 
 function parseJsonFromModelText(rawText: string): {
   colorPrincipal?: string | null;
   colorSecundario?: string | null;
+  descripcion?: string | null;
 } {
   const cleaned = rawText
     .trim()
@@ -80,11 +82,13 @@ function parseJsonFromModelText(rawText: string): {
   return JSON.parse(cleaned) as {
     colorPrincipal?: string | null;
     colorSecundario?: string | null;
+    descripcion?: string | null;
   };
 }
 
 /**
- * Llama a OpenRouter (modelos Gemini Flash Vision) para identificar colores de la prenda
+ * Llama a OpenRouter (modelos Gemini Flash Vision) en una sola llamada económica
+ * para detectar colores oficiales y redactar una descripción web/SEO de la variante.
  */
 export async function detectColorsWithOpenRouter(
   imageSource: string | Buffer,
@@ -135,17 +139,25 @@ export async function detectColorsWithOpenRouter(
     imageDataUri = `data:${mimeType};base64,${imageSource.toString("base64")}`;
   }
 
-  const prompt = `Eres un experto clasificador de colores para una tienda de ropa y textiles de moda.
-Analiza la prenda principal en la fotografía proporcionada y selecciona:
+  const prompt = `Eres un experto clasificador textil y redactor SEO de e-commerce para una tienda de ropa.
+Analiza la prenda principal en la fotografía proporcionada (si es un collage 2x2 de la misma prenda, evalúala en conjunto) y completa estos 3 campos:
+
 1. "colorPrincipal": El color dominante de la prenda, escogiendo OBLIGATORIAMENTE la opción más exacta de esta lista oficial de colores:
 [${AVAILABLE_COLOR_NAMES.join(", ")}]
 
-2. "colorSecundario": Si la prenda tiene un segundo color relevante (estampados, rayas, cuello, mangas de otro color, bordados, detalles), indícalo escogiendo de la misma lista oficial. Si la prenda es monocromática o de un solo color sólido, coloca null.
+2. "colorSecundario": Si la prenda tiene un segundo color relevante (estampados, rayas, cuello, mangas de otro color, bordados, franjas, detalles), indícalo escogiendo de la misma lista oficial. Si la prenda es monocromática o de un solo color sólido, coloca null.
+
+3. "descripcion": Redacta una descripción comercial detallada y natural en español, optimizada para web y SEO (entre 3 y 4 líneas en total + viñetas cortas), lista para pegar en la ficha del producto:
+- Inicia con 1 párrafo breve (2 oraciones) que nombre el tipo de prenda visible, su tono/combinación de colores, estilo/corte aparente y ocasión de uso.
+- Luego incluye 3 o 4 viñetas breves usando el símbolo "•" al inicio de cada línea (por ejemplo: "• Diseño: ...", "• Corte y ajuste: ...", "• Detalles visibles: ...", "• Estilo versátil: ...").
+- REGLA ESTRICTA: Describe ÚNICAMENTE lo que se observa en la imagen. NO inventes porcentajes de fibra ni materiales no confirmables (ej. no digas "100% algodón"), NO inventes marca, país de origen, precio ni instrucciones de lavado.
+- Usa saltos de línea "\\n" dentro del string JSON.
 
 Responde ÚNICAMENTE un objeto JSON estricto con esta estructura:
 {
   "colorPrincipal": "Nombre exacto de la lista",
-  "colorSecundario": "Nombre exacto de la lista o null"
+  "colorSecundario": "Nombre exacto de la lista o null",
+  "descripcion": "Texto SEO con viñetas"
 }`;
 
   let lastError: Error | null = null;
@@ -157,7 +169,8 @@ Responde ÚNICAMENTE un objeto JSON estricto con esta estructura:
         headers: getOpenRouterHeaders(apiKey),
         body: JSON.stringify({
           model,
-          temperature: 0.2,
+          temperature: 0.3,
+          max_tokens: 600,
           response_format: { type: "json_object" },
           messages: [
             {
@@ -169,7 +182,7 @@ Responde ÚNICAMENTE un objeto JSON estricto con esta estructura:
             },
           ],
         }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(25000),
       });
 
       const data = (await res.json()) as {
@@ -185,7 +198,7 @@ Responde ÚNICAMENTE un objeto JSON estricto con esta estructura:
         const message = data?.error?.message || `Error HTTP ${res.status}`;
         if (res.status === 402 || /credits|balance/i.test(message)) {
           throw new Error(
-            "Saldo insuficiente en OpenRouter para detectar colores. Agrega créditos en https://openrouter.ai/settings/credits."
+            "Saldo insuficiente en OpenRouter para analizar la prenda. Agrega créditos en https://openrouter.ai/settings/credits."
           );
         }
         throw new Error(message);
@@ -207,15 +220,23 @@ Responde ÚNICAMENTE un objeto JSON estricto con esta estructura:
 
       const colorPrincipal = matchAllowedColor(parsed.colorPrincipal) || "Negro";
       const colorSecundario = matchAllowedColor(parsed.colorSecundario);
+      const descripcion =
+        typeof parsed.descripcion === "string" && parsed.descripcion.trim()
+          ? parsed.descripcion.trim()
+          : undefined;
 
       return {
         colorPrincipal,
         colorSecundario: colorSecundario || undefined,
+        descripcion,
         confianza: "ALTA",
       };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      console.warn(`[OpenRouter Color] Intento con modelo ${model} falló:`, lastError.message);
+      console.warn(
+        `[OpenRouter Analysis] Intento con modelo ${model} falló:`,
+        lastError.message
+      );
       if (/Saldo insuficiente en OpenRouter/i.test(lastError.message)) {
         throw lastError;
       }
@@ -224,6 +245,6 @@ Responde ÚNICAMENTE un objeto JSON estricto con esta estructura:
 
   throw (
     lastError ||
-    new Error("No se pudo detectar el color de la prenda con OpenRouter")
+    new Error("No se pudo analizar la prenda con OpenRouter")
   );
 }
