@@ -1,5 +1,3 @@
-import { IModeloBase } from "@/models/modeloBase";
-
 export interface DetectColorsResponse {
   colorPrincipal: string;
   colorSecundario?: string;
@@ -33,74 +31,4 @@ export async function detectVariantColors(
   }
 
   return data as DetectColorsResponse;
-}
-
-export async function getModelosBase(): Promise<IModeloBase[]> {
-  const response = await fetch("/api/admin/modelos-base");
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.message || "Error al obtener modelos base");
-  }
-  return data as IModeloBase[];
-}
-
-export async function createModeloBase(
-  modelo: Partial<IModeloBase>
-): Promise<IModeloBase> {
-  const response = await fetch("/api/admin/modelos-base", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(modelo),
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.message || "Error al registrar modelo base");
-  }
-  return data as IModeloBase;
-}
-
-export async function updateModeloBase(
-  id: string,
-  updates: Partial<IModeloBase>
-): Promise<IModeloBase> {
-  const response = await fetch(`/api/admin/modelos-base/${id}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(updates),
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.message || "Error al actualizar modelo base");
-  }
-  return data as IModeloBase;
-}
-
-export async function deleteModeloBase(id: string): Promise<void> {
-  const response = await fetch(`/api/admin/modelos-base/${id}`, {
-    method: "DELETE",
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.message || "Error al eliminar modelo base");
-  }
-}
-
-export async function uploadModeloBaseImage(file: File): Promise<string> {
-  const formData = new FormData();
-  formData.append("file", file);
-
-  const response = await fetch("/api/uploads/modelos-base", {
-    method: "POST",
-    body: formData,
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.message || "Error al subir imagen del modelo a Cloudinary");
-  }
-
-  return data.url as string;
 }

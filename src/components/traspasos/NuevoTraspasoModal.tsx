@@ -4,6 +4,7 @@ import { useState, useMemo } from "react";
 import type { Sucursal } from "@/types/sucursal";
 import type { Producto, Variante } from "@/types/producto";
 import { formatMoney } from "@/utils/pricing";
+import { compareTallasOrden } from "@/utils/medidas";
 import { toast } from "sonner";
 import TraspasoThumb from "./TraspasoThumb";
 
@@ -79,6 +80,7 @@ export default function NuevoTraspasoModal({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [confirmIncludeAllOrigin, setConfirmIncludeAllOrigin] = useState(false);
 
   // Sucursal seleccionada
   const sucursalOrigen = sucursales.find((s) => s._id === origenId);
@@ -119,6 +121,69 @@ export default function NuevoTraspasoModal({
     // Fallback si no viene discriminado por sucursal
     return Math.max(0, v.stockDisponible ?? v.stock ?? 0);
   };
+
+  const getCostoUnitCPP = (p: Producto, v: Variante) =>
+    Number(
+      v.precioCosto !== undefined &&
+        v.precioCosto !== null &&
+        Number(v.precioCosto) > 0
+        ? v.precioCosto
+        : p.precioCosto || 0
+    );
+
+  // Resumen de variantes con stock del producto seleccionado
+  const resumenProductoActual = useMemo(() => {
+    if (!productoActual || !origenId) {
+      return { variantesConStock: 0, unidadesTotales: 0 };
+    }
+    let variantesConStock = 0;
+    let unidadesTotales = 0;
+    for (const v of productoActual.variantes || []) {
+      if (!v.varianteId) continue;
+      const branchInfo = v.sucursalesStock?.find((s) => s.sucursalId === origenId);
+      const disp = branchInfo
+        ? Math.max(0, branchInfo.stockDisponible)
+        : Math.max(0, v.stockDisponible ?? v.stock ?? 0);
+      if (disp > 0) {
+        variantesConStock += 1;
+        unidadesTotales += disp;
+      }
+    }
+    return { variantesConStock, unidadesTotales };
+  }, [productoActual, origenId]);
+
+  // Variantes ordenadas por color y luego talla para facilitar lectura
+  const variantesProductoActualOrdenadas = useMemo(() => {
+    if (!productoActual?.variantes) return [];
+    return [...productoActual.variantes].sort((a, b) => {
+      const c = (a.color || "")
+        .trim()
+        .localeCompare((b.color || "").trim(), "es", { sensitivity: "base" });
+      if (c !== 0) return c;
+      return compareTallasOrden(a.talla || "", b.talla || "");
+    });
+  }, [productoActual]);
+
+  // Resumen global de todo el inventario con stock disponible en la sucursal de origen
+  const resumenGlobalOrigen = useMemo(() => {
+    if (!origenId) return { variantesConStock: 0, unidadesTotales: 0 };
+    let variantesConStock = 0;
+    let unidadesTotales = 0;
+    for (const p of productos) {
+      for (const v of p.variantes || []) {
+        if (!v.varianteId) continue;
+        const branchInfo = v.sucursalesStock?.find((s) => s.sucursalId === origenId);
+        const disp = branchInfo
+          ? Math.max(0, branchInfo.stockDisponible)
+          : Math.max(0, v.stockDisponible ?? v.stock ?? 0);
+        if (disp > 0) {
+          variantesConStock += 1;
+          unidadesTotales += disp;
+        }
+      }
+    }
+    return { variantesConStock, unidadesTotales };
+  }, [productos, origenId]);
 
   const stockDisponibleVarActual = varianteActual
     ? getStockOrigenForVariant(varianteActual)
@@ -161,11 +226,7 @@ export default function NuevoTraspasoModal({
     }
 
     // Costo CPP
-    const costoUnit = Number(
-      varianteActual.precioCosto !== undefined && varianteActual.precioCosto !== null && Number(varianteActual.precioCosto) > 0
-        ? varianteActual.precioCosto
-        : productoActual.precioCosto || 0
-    );
+    const costoUnit = getCostoUnitCPP(productoActual, varianteActual);
 
     const resolvedImage = getProductImage(productoActual, varianteActual);
 
@@ -198,6 +259,106 @@ export default function NuevoTraspasoModal({
 
     toast.success(`Añadido: ${productoActual.nombre} (${varianteActual.color} - ${varianteActual.talla})`);
     setCantidadAdd(1);
+  };
+
+  // Añadir en bloque todas las variantes con stock disponible de uno o varios productos
+  const handleBulkAddVariants = (
+    targetProducts: Producto[],
+    mode: "ALL_STOCK" | "ONE_EACH",
+    scopeLabel: string
+  ) => {
+    if (!origenId) {
+      toast.error("Selecciona una sucursal de origen primero");
+      return;
+    }
+
+    let addedVariants = 0;
+    let updatedVariants = 0;
+    let totalUnitsAdded = 0;
+
+    setItemsDraft((prev) => {
+      const nextMap = new Map<string, DraftItem>(
+        prev.map((item) => [item.varianteId, { ...item }])
+      );
+
+      for (const prod of targetProducts) {
+        for (const v of prod.variantes || []) {
+          if (!v.varianteId) continue;
+          const stockDisp = getStockOrigenForVariant(v);
+          if (stockDisp <= 0) continue;
+
+          const existing = nextMap.get(v.varianteId);
+
+          if (mode === "ALL_STOCK") {
+            if (existing) {
+              if (existing.cantidadEnviada < stockDisp) {
+                totalUnitsAdded += stockDisp - existing.cantidadEnviada;
+                existing.cantidadEnviada = stockDisp;
+                existing.stockDisponibleOrigen = stockDisp;
+                updatedVariants += 1;
+              }
+            } else {
+              nextMap.set(v.varianteId, {
+                productoId: prod._id,
+                productoNombre: prod.nombre,
+                modelo: prod.modelo || "",
+                sku: prod.sku || "",
+                varianteId: v.varianteId,
+                color: v.color,
+                talla: v.talla,
+                imagen: getProductImage(prod, v),
+                costoUnitarioCPP: getCostoUnitCPP(prod, v),
+                cantidadEnviada: stockDisp,
+                stockDisponibleOrigen: stockDisp,
+              });
+              addedVariants += 1;
+              totalUnitsAdded += stockDisp;
+            }
+          } else {
+            // ONE_EACH: añade 1 unidad por variante disponible sin exceder el stock
+            if (existing) {
+              if (existing.cantidadEnviada < stockDisp) {
+                existing.cantidadEnviada += 1;
+                existing.stockDisponibleOrigen = stockDisp;
+                updatedVariants += 1;
+                totalUnitsAdded += 1;
+              }
+            } else {
+              nextMap.set(v.varianteId, {
+                productoId: prod._id,
+                productoNombre: prod.nombre,
+                modelo: prod.modelo || "",
+                sku: prod.sku || "",
+                varianteId: v.varianteId,
+                color: v.color,
+                talla: v.talla,
+                imagen: getProductImage(prod, v),
+                costoUnitarioCPP: getCostoUnitCPP(prod, v),
+                cantidadEnviada: 1,
+                stockDisponibleOrigen: stockDisp,
+              });
+              addedVariants += 1;
+              totalUnitsAdded += 1;
+            }
+          }
+        }
+      }
+
+      return Array.from(nextMap.values());
+    });
+
+    if (addedVariants === 0 && updatedVariants === 0) {
+      toast.info(
+        `No hay más unidades disponibles para agregar en ${scopeLabel}`
+      );
+      return;
+    }
+
+    toast.success(
+      `${scopeLabel}: +${totalUnitsAdded} u. (${addedVariants} nuevas${
+        updatedVariants > 0 ? `, ${updatedVariants} actualizadas` : ""
+      })`
+    );
   };
 
   // Actualizar cantidad directamente en el borrador
@@ -393,25 +554,72 @@ export default function NuevoTraspasoModal({
                 </span>
               </div>
 
-              {/* Buscador de producto */}
-              <div className="relative w-full sm:w-72">
-                <input
-                  type="text"
-                  placeholder="Buscar por nombre, modelo, SKU..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-white/10 bg-slate-800 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-cyan-500"
-                />
-                <svg
-                  className="w-4 h-4 text-slate-400 absolute left-3 top-2.5"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                </svg>
+              {/* Buscador de producto + Incluir todo de origen */}
+              <div className="flex flex-wrap items-center gap-2">
+                {resumenGlobalOrigen.variantesConStock > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmIncludeAllOrigin((v) => !v)}
+                    className="px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                    title="Agregar todas las variantes con stock disponible de esta sucursal"
+                  >
+                    ⚡ Incluir todo de origen ({resumenGlobalOrigen.unidadesTotales} u.)
+                  </button>
+                )}
+
+                <div className="relative flex-1 sm:w-64 sm:flex-none">
+                  <input
+                    type="text"
+                    placeholder="Buscar por nombre, modelo, SKU..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full pl-9 pr-3 py-2 rounded-xl border border-white/10 bg-slate-800 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-cyan-500"
+                  />
+                  <svg
+                    className="w-4 h-4 text-slate-400 absolute left-3 top-2.5"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                  </svg>
+                </div>
               </div>
             </div>
+
+            {/* Confirmación para incluir todo el inventario de la sucursal origen */}
+            {confirmIncludeAllOrigin && (
+              <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <p className="text-emerald-100">
+                  ¿Incluir las <strong>{resumenGlobalOrigen.variantesConStock}</strong> variantes con stock (
+                  <strong>{resumenGlobalOrigen.unidadesTotales} u.</strong>) de{" "}
+                  <strong>{sucursalOrigen?.nombre || "origen"}</strong>?
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleBulkAddVariants(
+                        productos,
+                        "ALL_STOCK",
+                        `Todo ${sucursalOrigen?.nombre || "origen"}`
+                      );
+                      setConfirmIncludeAllOrigin(false);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-bold cursor-pointer"
+                  >
+                    Sí, incluir todo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmIncludeAllOrigin(false)}
+                    className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 font-medium cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Grid o Selector de Productos filtrados */}
             <div className="space-y-3">
@@ -462,8 +670,8 @@ export default function NuevoTraspasoModal({
             {/* Variantes del Producto Seleccionado */}
             {productoActual && (
               <div className="pt-3 border-t border-white/10 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-white">
                       Variantes de {productoActual.nombre}
                     </span>
@@ -472,14 +680,47 @@ export default function NuevoTraspasoModal({
                         Mod: {productoActual.modelo}
                       </span>
                     )}
+                    <span className="text-[11px] text-slate-400">
+                      ({resumenProductoActual.variantesConStock} disp. · {resumenProductoActual.unidadesTotales} u. en {sucursalOrigen?.nombre || "origen"})
+                    </span>
                   </div>
-                  <span className="text-[11px] text-slate-400">
-                    Stock en {sucursalOrigen?.nombre || "origen"}:
-                  </span>
+
+                  {resumenProductoActual.variantesConStock > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleBulkAddVariants(
+                            [productoActual],
+                            "ONE_EACH",
+                            productoActual.nombre
+                          )
+                        }
+                        className="px-2.5 py-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 text-[11px] font-semibold transition cursor-pointer"
+                        title="Añade 1 unidad de cada variante con stock disponible"
+                      >
+                        +1 de c/variante ({resumenProductoActual.variantesConStock})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleBulkAddVariants(
+                            [productoActual],
+                            "ALL_STOCK",
+                            productoActual.nombre
+                          )
+                        }
+                        className="px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[11px] font-bold transition cursor-pointer"
+                        title="Añade todo el stock disponible de todas las variantes de este producto"
+                      >
+                        ⚡ Incluir todo ({resumenProductoActual.unidadesTotales} u.)
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-                  {productoActual.variantes?.map((v) => {
+                  {variantesProductoActualOrdenadas.map((v) => {
                     const isSelected = v.varianteId === selectedVarId;
                     const stockOrigen = getStockOrigenForVariant(v);
                     const hasStock = stockOrigen > 0;

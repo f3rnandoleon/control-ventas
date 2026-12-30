@@ -9,9 +9,146 @@ import { formatMoney } from "@/utils/pricing";
 import { getVarianteImagenPrincipal } from "@/utils/varianteImagen";
 import CloudinaryImage from "@/components/ui/CloudinaryImage";
 import { useAuth } from "@/context/AuthContext";
+import { compareTallasOrden } from "@/utils/medidas";
 import VarianteDetalleDrawer from "./VarianteDetalleDrawer";
 import AjusteStockModal from "./AjusteStockModal";
 import ReclasificarVarianteModal from "./ReclasificarVarianteModal";
+
+type OrdenVariantes =
+  | "colorAsc"
+  | "colorDesc"
+  | "tallaAsc"
+  | "tallaDesc"
+  | "dispDesc"
+  | "dispAsc"
+  | "fisicoDesc"
+  | "fisicoAsc"
+  | "reservadoDesc"
+  | "estado"
+  | "original";
+
+const ESTADO_PRIORIDAD: Record<"AGOTADO" | "BAJO" | "NORMAL", number> = {
+  AGOTADO: 0,
+  BAJO: 1,
+  NORMAL: 2,
+};
+
+function getStockVarianteSegunSucursal(v: Variante, sId: string) {
+  if (sId === "TODAS" || !v.sucursalesStock || v.sucursalesStock.length === 0) {
+    const fisico = Number(v.stock || 0);
+    const reservado = Number(v.stockReservado || 0);
+    return {
+      fisico,
+      reservado,
+      disponible: Math.max(0, fisico - reservado),
+    };
+  }
+  const sInfo = v.sucursalesStock.find((s) => s.sucursalId === sId);
+  const fisico = sInfo ? Math.max(0, Number(sInfo.stockFisico || 0)) : 0;
+  const reservado = sInfo ? Math.max(0, Number(sInfo.stockReservado || 0)) : 0;
+  return {
+    fisico,
+    reservado,
+    disponible: Math.max(0, fisico - reservado),
+  };
+}
+
+function calcularEstadoStock(stock: number, stockMinimo: number = 2) {
+  if (stock <= 0) return "AGOTADO" as const;
+  if (stock <= stockMinimo) return "BAJO" as const;
+  return "NORMAL" as const;
+}
+
+function compareByColorThenTalla(a: Variante, b: Variante, dir: 1 | -1 = 1) {
+  const colorCmp = (a.color || "")
+    .trim()
+    .localeCompare((b.color || "").trim(), "es", { sensitivity: "base" });
+  if (colorCmp !== 0) return colorCmp * dir;
+
+  const secCmp = (a.colorSecundario || "")
+    .trim()
+    .localeCompare((b.colorSecundario || "").trim(), "es", { sensitivity: "base" });
+  if (secCmp !== 0) return secCmp * dir;
+
+  return compareTallasOrden(a.talla || "", b.talla || "");
+}
+
+function compareByTallaThenColor(a: Variante, b: Variante, dir: 1 | -1 = 1) {
+  const tallaCmp = compareTallasOrden(a.talla || "", b.talla || "");
+  if (tallaCmp !== 0) return tallaCmp * dir;
+
+  return compareByColorThenTalla(a, b, 1);
+}
+
+function sortVariantesList(
+  variantes: Variante[],
+  orden: OrdenVariantes,
+  stockMinimo: number,
+  sucursalId: string
+): Variante[] {
+  if (orden === "original") return variantes;
+
+  return [...variantes].sort((a, b) => {
+    switch (orden) {
+      case "colorAsc":
+        return compareByColorThenTalla(a, b, 1);
+      case "colorDesc":
+        return compareByColorThenTalla(a, b, -1);
+      case "tallaAsc":
+        return compareByTallaThenColor(a, b, 1);
+      case "tallaDesc":
+        return compareByTallaThenColor(a, b, -1);
+      case "dispDesc": {
+        const diff =
+          getStockVarianteSegunSucursal(b, sucursalId).disponible -
+          getStockVarianteSegunSucursal(a, sucursalId).disponible;
+        return diff !== 0 ? diff : compareByColorThenTalla(a, b, 1);
+      }
+      case "dispAsc": {
+        const diff =
+          getStockVarianteSegunSucursal(a, sucursalId).disponible -
+          getStockVarianteSegunSucursal(b, sucursalId).disponible;
+        return diff !== 0 ? diff : compareByColorThenTalla(a, b, 1);
+      }
+      case "fisicoDesc": {
+        const diff =
+          getStockVarianteSegunSucursal(b, sucursalId).fisico -
+          getStockVarianteSegunSucursal(a, sucursalId).fisico;
+        return diff !== 0 ? diff : compareByColorThenTalla(a, b, 1);
+      }
+      case "fisicoAsc": {
+        const diff =
+          getStockVarianteSegunSucursal(a, sucursalId).fisico -
+          getStockVarianteSegunSucursal(b, sucursalId).fisico;
+        return diff !== 0 ? diff : compareByColorThenTalla(a, b, 1);
+      }
+      case "reservadoDesc": {
+        const diff =
+          getStockVarianteSegunSucursal(b, sucursalId).reservado -
+          getStockVarianteSegunSucursal(a, sucursalId).reservado;
+        return diff !== 0 ? diff : compareByColorThenTalla(a, b, 1);
+      }
+      case "estado": {
+        const stA = calcularEstadoStock(
+          getStockVarianteSegunSucursal(a, sucursalId).disponible,
+          stockMinimo
+        );
+        const stB = calcularEstadoStock(
+          getStockVarianteSegunSucursal(b, sucursalId).disponible,
+          stockMinimo
+        );
+        const diff = ESTADO_PRIORIDAD[stA] - ESTADO_PRIORIDAD[stB];
+        if (diff !== 0) return diff;
+        const dispDiff =
+          getStockVarianteSegunSucursal(a, sucursalId).disponible -
+          getStockVarianteSegunSucursal(b, sucursalId).disponible;
+        return dispDiff !== 0 ? dispDiff : compareByColorThenTalla(a, b, 1);
+      }
+      default:
+        return 0;
+    }
+  });
+}
 
 interface StockJerarquicoViewProps {
   productos: ProductoInventario[];
@@ -34,6 +171,7 @@ export default function StockJerarquicoView({
   const [tallaSeleccionada, setTallaSeleccionada] = useState<string>("TODAS");
   const [estadoStockFiltro, setEstadoStockFiltro] = useState<"TODOS" | "NORMAL" | "BAJO" | "AGOTADO">("TODOS");
   const [ordenarPor, setOrdenarPor] = useState<"nombre" | "stockDesc" | "stockAsc">("nombre");
+  const [ordenVariantes, setOrdenVariantes] = useState<OrdenVariantes>("colorAsc");
 
   // Filtro de sucursal
   const [sucursales, setSucursales] = useState<Sucursal[]>([]);
@@ -117,38 +255,10 @@ export default function StockJerarquicoView({
       }
     }
     return {
-      colores: ["TODOS", ...Array.from(colorSet).sort()],
-      tallas: ["TODAS", ...Array.from(tallaSet).sort()],
+      colores: ["TODOS", ...Array.from(colorSet).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }))],
+      tallas: ["TODAS", ...Array.from(tallaSet).sort(compareTallasOrden)],
     };
   }, [productos]);
-
-  // Función helper para obtener stock físico y disponible de una variante según la sucursal elegida
-  const getStockVarianteSegunSucursal = (v: Variante, sId: string) => {
-    if (sId === "TODAS" || !v.sucursalesStock || v.sucursalesStock.length === 0) {
-      const fisico = Number(v.stock || 0);
-      const reservado = Number(v.stockReservado || 0);
-      return {
-        fisico,
-        reservado,
-        disponible: Math.max(0, fisico - reservado),
-      };
-    }
-    const sInfo = v.sucursalesStock.find((s) => s.sucursalId === sId);
-    const fisico = sInfo ? Math.max(0, Number(sInfo.stockFisico || 0)) : 0;
-    const reservado = sInfo ? Math.max(0, Number(sInfo.stockReservado || 0)) : 0;
-    return {
-      fisico,
-      reservado,
-      disponible: Math.max(0, fisico - reservado),
-    };
-  };
-
-  // Función de estado de stock para una variante o producto
-  const calcularEstadoStock = (stock: number, stockMinimo: number = 2) => {
-    if (stock <= 0) return "AGOTADO";
-    if (stock <= stockMinimo) return "BAJO";
-    return "NORMAL";
-  };
 
   // Filtrado Jerárquico: Producto -> Variantes (considerando la sucursal activa)
   const productosFiltrados = useMemo(() => {
@@ -197,15 +307,23 @@ export default function StockJerarquicoView({
           return null;
         }
 
+        // Ordenar variantes según el criterio activo (color, talla, disponibilidad, estado, etc.)
+        const variantesOrdenadas = sortVariantesList(
+          variantesCoincidentes,
+          ordenVariantes,
+          producto.stockMinimo || 2,
+          sucursalSeleccionadaId
+        );
+
         // Stock total de las variantes filtradas para la sucursal seleccionada
-        const stockFiltrado = variantesCoincidentes.reduce(
+        const stockFiltrado = variantesOrdenadas.reduce(
           (acc, v) => acc + getStockVarianteSegunSucursal(v, sucursalSeleccionadaId).fisico,
           0
         );
 
         return {
           ...producto,
-          variantesFiltradas: variantesCoincidentes,
+          variantesFiltradas: variantesOrdenadas,
           stockTotalFiltrado: stockFiltrado,
         };
       })
@@ -228,6 +346,7 @@ export default function StockJerarquicoView({
     estadoStockFiltro,
     sucursalSeleccionadaId,
     ordenarPor,
+    ordenVariantes,
   ]);
 
   // Nombre de la sucursal seleccionada para el badge en KPIs
@@ -297,6 +416,52 @@ export default function StockJerarquicoView({
       newState[p._id] = !todosExpandidos;
     }
     setExpandedProducts(newState);
+  };
+
+  const handleSortHeaderClick = (
+    column: "color" | "talla" | "fisico" | "reservado" | "disponible" | "estado"
+  ) => {
+    setOrdenVariantes((prev) => {
+      switch (column) {
+        case "color":
+          return prev === "colorAsc" ? "colorDesc" : "colorAsc";
+        case "talla":
+          return prev === "tallaAsc" ? "tallaDesc" : "tallaAsc";
+        case "fisico":
+          return prev === "fisicoDesc" ? "fisicoAsc" : "fisicoDesc";
+        case "reservado":
+          return prev === "reservadoDesc" ? "colorAsc" : "reservadoDesc";
+        case "disponible":
+          return prev === "dispDesc" ? "dispAsc" : "dispDesc";
+        case "estado":
+          return prev === "estado" ? "dispDesc" : "estado";
+        default:
+          return prev;
+      }
+    });
+  };
+
+  const renderSortIndicator = (
+    column: "color" | "talla" | "fisico" | "reservado" | "disponible" | "estado"
+  ) => {
+    if (column === "color") {
+      if (ordenVariantes === "colorAsc") return " ↑";
+      if (ordenVariantes === "colorDesc") return " ↓";
+    } else if (column === "talla") {
+      if (ordenVariantes === "tallaAsc") return " ↑";
+      if (ordenVariantes === "tallaDesc") return " ↓";
+    } else if (column === "fisico") {
+      if (ordenVariantes === "fisicoDesc") return " ↓";
+      if (ordenVariantes === "fisicoAsc") return " ↑";
+    } else if (column === "reservado") {
+      if (ordenVariantes === "reservadoDesc") return " ↓";
+    } else if (column === "disponible") {
+      if (ordenVariantes === "dispDesc") return " ↓";
+      if (ordenVariantes === "dispAsc") return " ↑";
+    } else if (column === "estado") {
+      if (ordenVariantes === "estado") return " ↑";
+    }
+    return "";
   };
 
   return (
@@ -397,15 +562,35 @@ export default function StockJerarquicoView({
           </div>
 
           {/* ORDENAR Y EXPANDIR */}
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={ordenarPor}
               onChange={(e) => setOrdenarPor(e.target.value as "nombre" | "stockDesc" | "stockAsc")}
+              title="Ordenar productos"
               className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-gray-300 outline-none focus:border-sky-500 dark:focus:border-cyan-500 cursor-pointer"
             >
-              <option value="nombre">Ordenar: Nombre A-Z</option>
-              <option value="stockDesc">Ordenar: Mayor Stock</option>
-              <option value="stockAsc">Ordenar: Menor Stock</option>
+              <option value="nombre">Productos: Nombre A-Z</option>
+              <option value="stockDesc">Productos: Mayor Stock</option>
+              <option value="stockAsc">Productos: Menor Stock</option>
+            </select>
+
+            <select
+              value={ordenVariantes}
+              onChange={(e) => setOrdenVariantes(e.target.value as OrdenVariantes)}
+              title="Ordenar variantes dentro de cada producto"
+              className="rounded-xl border border-sky-300 dark:border-cyan-500/30 bg-sky-50/70 dark:bg-slate-900 px-3 py-2 text-xs font-bold text-sky-900 dark:text-cyan-200 outline-none focus:border-sky-500 dark:focus:border-cyan-400 cursor-pointer"
+            >
+              <option value="colorAsc">Variantes: Color (A-Z → Talla)</option>
+              <option value="colorDesc">Variantes: Color (Z-A → Talla)</option>
+              <option value="tallaAsc">Variantes: Talla (menor → mayor)</option>
+              <option value="tallaDesc">Variantes: Talla (mayor → menor)</option>
+              <option value="dispDesc">Variantes: Mayor disponible</option>
+              <option value="dispAsc">Variantes: Menor disponible</option>
+              <option value="fisicoDesc">Variantes: Mayor stock físico</option>
+              <option value="fisicoAsc">Variantes: Menor stock físico</option>
+              <option value="reservadoDesc">Variantes: Mayor reservado</option>
+              <option value="estado">Variantes: Estado (Agotado → Normal)</option>
+              <option value="original">Variantes: Orden de registro</option>
             </select>
 
             <button
@@ -628,6 +813,73 @@ export default function StockJerarquicoView({
                 {/* SUB-NIVEL DETALLE: VARIANTES DEL PRODUCTO */}
                 {isExpanded && (
                   <div className="border-t border-slate-200 bg-slate-50/70 dark:border-white/10 dark:bg-black/30 p-3.5 sm:p-5 animate-in fade-in duration-150">
+                    {/* Barra rápida de ordenamiento de variantes */}
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-3 mb-2 border-b border-slate-200/70 dark:border-white/10 text-[11px]">
+                      <span className="text-slate-500 dark:text-gray-400 font-semibold shrink-0 mr-1">
+                        Ordenar por:
+                      </span>
+                      {(
+                        [
+                          {
+                            label: "Color",
+                            active: ordenVariantes === "colorAsc" || ordenVariantes === "colorDesc",
+                            suffix: ordenVariantes === "colorAsc" ? " A-Z" : ordenVariantes === "colorDesc" ? " Z-A" : "",
+                            onClick: () => handleSortHeaderClick("color"),
+                          },
+                          {
+                            label: "Talla",
+                            active: ordenVariantes === "tallaAsc" || ordenVariantes === "tallaDesc",
+                            suffix: ordenVariantes === "tallaAsc" ? " ↑" : ordenVariantes === "tallaDesc" ? " ↓" : "",
+                            onClick: () => handleSortHeaderClick("talla"),
+                          },
+                          {
+                            label: "Disponible",
+                            active: ordenVariantes === "dispDesc" || ordenVariantes === "dispAsc",
+                            suffix: ordenVariantes === "dispDesc" ? " ↓" : ordenVariantes === "dispAsc" ? " ↑" : "",
+                            onClick: () => handleSortHeaderClick("disponible"),
+                          },
+                          {
+                            label: "Físico",
+                            active: ordenVariantes === "fisicoDesc" || ordenVariantes === "fisicoAsc",
+                            suffix: ordenVariantes === "fisicoDesc" ? " ↓" : ordenVariantes === "fisicoAsc" ? " ↑" : "",
+                            onClick: () => handleSortHeaderClick("fisico"),
+                          },
+                          {
+                            label: "Reservado",
+                            active: ordenVariantes === "reservadoDesc",
+                            suffix: ordenVariantes === "reservadoDesc" ? " ↓" : "",
+                            onClick: () => handleSortHeaderClick("reservado"),
+                          },
+                          {
+                            label: "Agotadas 1°",
+                            active: ordenVariantes === "estado",
+                            suffix: "",
+                            onClick: () => handleSortHeaderClick("estado"),
+                          },
+                          {
+                            label: "Registro",
+                            active: ordenVariantes === "original",
+                            suffix: "",
+                            onClick: () => setOrdenVariantes("original"),
+                          },
+                        ] as const
+                      ).map((chip) => (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={chip.onClick}
+                          className={`shrink-0 px-2.5 py-1 rounded-lg font-semibold border transition cursor-pointer active:scale-95 ${
+                            chip.active
+                              ? "border-sky-500 bg-sky-600 text-white dark:border-cyan-400 dark:bg-cyan-500/20 dark:text-cyan-200 shadow-sm"
+                              : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10"
+                          }`}
+                        >
+                          {chip.label}
+                          {chip.suffix}
+                        </button>
+                      ))}
+                    </div>
+
                     {/* VISTA MÓVIL: TARJETAS DE VARIANTES (sm:hidden) */}
                     <div className="space-y-3 sm:hidden">
                       {producto.variantesFiltradas.map((variante, idx) => {
@@ -761,13 +1013,85 @@ export default function StockJerarquicoView({
                         <thead className="text-slate-500 dark:text-gray-400 border-b border-slate-200 dark:border-white/10 uppercase tracking-wider text-[10px] font-semibold">
                           <tr>
                             <th className="px-3 py-2 text-left">Foto</th>
-                            <th className="px-3 py-2 text-left">Color</th>
-                            <th className="px-3 py-2 text-center">Talla</th>
+                            <th className="px-3 py-2 text-left">
+                              <button
+                                type="button"
+                                onClick={() => handleSortHeaderClick("color")}
+                                className={`uppercase tracking-wider hover:text-sky-700 dark:hover:text-cyan-300 cursor-pointer transition ${
+                                  ordenVariantes === "colorAsc" || ordenVariantes === "colorDesc"
+                                    ? "text-sky-700 dark:text-cyan-300 font-bold"
+                                    : ""
+                                }`}
+                              >
+                                Color{renderSortIndicator("color")}
+                              </button>
+                            </th>
+                            <th className="px-3 py-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleSortHeaderClick("talla")}
+                                className={`uppercase tracking-wider hover:text-sky-700 dark:hover:text-cyan-300 cursor-pointer transition ${
+                                  ordenVariantes === "tallaAsc" || ordenVariantes === "tallaDesc"
+                                    ? "text-sky-700 dark:text-cyan-300 font-bold"
+                                    : ""
+                                }`}
+                              >
+                                Talla{renderSortIndicator("talla")}
+                              </button>
+                            </th>
                             <th className="px-3 py-2 text-left">Código / QR</th>
-                            <th className="px-3 py-2 text-center">Físico</th>
-                            <th className="px-3 py-2 text-center">Reservado</th>
-                            <th className="px-3 py-2 text-center">Disponible</th>
-                            <th className="px-3 py-2 text-center">Estado</th>
+                            <th className="px-3 py-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleSortHeaderClick("fisico")}
+                                className={`uppercase tracking-wider hover:text-sky-700 dark:hover:text-cyan-300 cursor-pointer transition ${
+                                  ordenVariantes === "fisicoDesc" || ordenVariantes === "fisicoAsc"
+                                    ? "text-sky-700 dark:text-cyan-300 font-bold"
+                                    : ""
+                                }`}
+                              >
+                                Físico{renderSortIndicator("fisico")}
+                              </button>
+                            </th>
+                            <th className="px-3 py-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleSortHeaderClick("reservado")}
+                                className={`uppercase tracking-wider hover:text-sky-700 dark:hover:text-cyan-300 cursor-pointer transition ${
+                                  ordenVariantes === "reservadoDesc"
+                                    ? "text-sky-700 dark:text-cyan-300 font-bold"
+                                    : ""
+                                }`}
+                              >
+                                Reservado{renderSortIndicator("reservado")}
+                              </button>
+                            </th>
+                            <th className="px-3 py-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleSortHeaderClick("disponible")}
+                                className={`uppercase tracking-wider hover:text-sky-700 dark:hover:text-cyan-300 cursor-pointer transition ${
+                                  ordenVariantes === "dispDesc" || ordenVariantes === "dispAsc"
+                                    ? "text-sky-700 dark:text-cyan-300 font-bold"
+                                    : ""
+                                }`}
+                              >
+                                Disponible{renderSortIndicator("disponible")}
+                              </button>
+                            </th>
+                            <th className="px-3 py-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleSortHeaderClick("estado")}
+                                className={`uppercase tracking-wider hover:text-sky-700 dark:hover:text-cyan-300 cursor-pointer transition ${
+                                  ordenVariantes === "estado"
+                                    ? "text-sky-700 dark:text-cyan-300 font-bold"
+                                    : ""
+                                }`}
+                              >
+                                Estado{renderSortIndicator("estado")}
+                              </button>
+                            </th>
                             <th className="px-3 py-2 text-right">Acción</th>
                           </tr>
                         </thead>
